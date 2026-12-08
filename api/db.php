@@ -6,22 +6,24 @@ require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-if ($method !== 'GET' && $method !== 'POST') {
-    jsonResponse(['error' => 'Method not allowed. Use GET or POST.'], 405);
+if (!in_array($method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+    jsonResponse(['error' => 'Method not allowed.'], 405);
 }
 
-// Verify password before exposing database contents or workspace inventory
-$providedPassword = (string) ($_SERVER['HTTP_X_DB_PASS'] ?? '');
-if ($providedPassword === '' && $method === 'POST') {
+$input = [];
+if ($method !== 'GET') {
     $rawBody = file_get_contents('php://input');
     if ($rawBody !== false && trim($rawBody) !== '') {
         $decoded = json_decode($rawBody, true);
-        if (is_array($decoded) && isset($decoded['password'])) {
-            $providedPassword = (string) $decoded['password'];
+        if (!is_array($decoded)) {
+            jsonResponse(['error' => 'Invalid JSON request body.'], 400);
         }
+        $input = $decoded;
     }
 }
 
+// Verify password before exposing or mutating database contents
+$providedPassword = (string) ($_SERVER['HTTP_X_DB_PASS'] ?? ($input['password'] ?? ''));
 $expectedPassword = getenv('DB_ADMIN_PASSWORD') ?: ($_ENV['DB_ADMIN_PASSWORD'] ?? 'terrorbhai');
 
 if ($providedPassword === '' || !hash_equals($expectedPassword, $providedPassword)) {
@@ -152,7 +154,7 @@ function collectProjectFiles(string $projectRoot): array
 function normalizeCellValue(mixed $value): mixed
 {
     if (is_bool($value)) {
-        return $value ? 'true' : 'false';
+        return $value;
     }
     if ($value === null) {
         return null;
@@ -170,6 +172,365 @@ function normalizeCellValue(mixed $value): mixed
         }
     }
     return $value;
+}
+
+/**
+ * Returns valid public table names mapped to their column metadata and primary key.
+ */
+function getPublicTableSchemas(PDO $pdo): array
+{
+    $colRows = $pdo->query(
+        "SELECT
+            c.table_name,
+            c.column_name,
+            c.data_type,
+            c.udt_name,
+            c.is_nullable,
+            c.column_default
+         FROM information_schema.columns c
+         INNER JOIN information_schema.tables t
+            ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+         WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+         ORDER BY c.table_name ASC, c.ordinal_position ASC"
+    )->fetchAll();
+
+    $pkRows = $pdo->query(
+        "SELECT
+            kcu.table_name,
+            kcu.column_name
+         FROM information_schema.table_constraints tc
+         INNER JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_name = kcu.constraint_name
+            AND tc.table_schema = kcu.table_schema
+         WHERE tc.constraint_type = 'PRIMARY KEY'
+           AND tc.table_schema = 'public'
+         ORDER BY kcu.ordinal_position ASC"
+    )->fetchAll();
+
+    $primaryKeys = [];
+    foreach ($pkRows as $pk) {
+        if (!isset($primaryKeys[$pk['table_name']])) {
+            $primaryKeys[$pk['table_name']] = $pk['column_name'];
+        }
+    }
+
+    $schemas = [];
+    foreach ($colRows as $row) {
+        $tableName = $row['table_name'];
+        if (!isset($schemas[$tableName])) {
+            $schemas[$tableName] = [
+                'primaryKey' => $primaryKeys[$tableName] ?? 'id',
+                'columns' => [],
+            ];
+        }
+        $defaultExpr = $row['column_default'];
+        $isAuto = is_string($defaultExpr) && (
+            str_contains($defaultExpr, 'nextval(') ||
+            str_contains(strtolower($defaultExpr), 'now()') ||
+            str_contains(strtolower($defaultExpr), 'current_timestamp')
+        );
+
+        $schemas[$tableName]['columns'][$row['column_name']] = [
+            'name' => $row['column_name'],
+            'dataType' => $row['data_type'],
+            'udtName' => $row['udt_name'],
+            'nullable' => $row['is_nullable'] === 'YES',
+            'hasDefault' => $defaultExpr !== null,
+            'isAuto' => $isAuto,
+        ];
+    }
+
+    return $schemas;
+}
+
+/**
+ * Coerces a submitted value according to the PostgreSQL column metadata.
+ *
+ * @throws InvalidArgumentException
+ */
+function coerceColumnValue(mixed $value, array $meta): array
+{
+    $type = strtolower((string) ($meta['dataType'] ?? 'text'));
+    $udt = strtolower((string) ($meta['udtName'] ?? ''));
+
+    if ($value === null) {
+        if (!$meta['nullable'] && !$meta['hasDefault']) {
+            throw new InvalidArgumentException("Field '{$meta['name']}' is required.");
+        }
+        return [null, PDO::PARAM_NULL];
+    }
+
+    if ($type === 'boolean' || $udt === 'bool') {
+        $bool = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($bool === null) {
+            throw new InvalidArgumentException("Field '{$meta['name']}' must be true or false.");
+        }
+        return [$bool, PDO::PARAM_BOOL];
+    }
+
+    if ($type === 'jsonb' || $type === 'json' || $udt === 'jsonb' || $udt === 'json') {
+        if (is_array($value) || is_object($value)) {
+            $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($encoded === false) {
+                throw new InvalidArgumentException("Field '{$meta['name']}' contains invalid JSON.");
+            }
+            return [$encoded, PDO::PARAM_STR];
+        }
+        $trimmed = trim((string) $value);
+        if ($trimmed === '') {
+            return ['[]', PDO::PARAM_STR];
+        }
+        $decoded = json_decode($trimmed, true);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            throw new InvalidArgumentException("Field '{$meta['name']}' must be valid JSON (e.g. [\"Tag\"]).");
+        }
+        return [json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), PDO::PARAM_STR];
+    }
+
+    if (in_array($type, ['integer', 'bigint', 'smallint'], true)) {
+        if ($value === '') {
+            if ($meta['nullable']) {
+                return [null, PDO::PARAM_NULL];
+            }
+            throw new InvalidArgumentException("Field '{$meta['name']}' must be a whole number.");
+        }
+        if (!is_numeric($value)) {
+            throw new InvalidArgumentException("Field '{$meta['name']}' must be a whole number.");
+        }
+        return [(int) $value, PDO::PARAM_INT];
+    }
+
+    $str = (string) $value;
+    if (trim($str) === '') {
+        if ($meta['nullable']) {
+            return [null, PDO::PARAM_NULL];
+        }
+        if (!$meta['hasDefault']) {
+            throw new InvalidArgumentException("Field '{$meta['name']}' cannot be empty.");
+        }
+    }
+
+    return [$str, PDO::PARAM_STR];
+}
+
+/**
+ * Formats friendly PostgreSQL constraint violation messages.
+ */
+function formatPgError(PDOException $e): array
+{
+    $sqlState = $e->getCode();
+    $msg = $e->getMessage();
+
+    if ($sqlState === '23505') {
+        return ['A record with that unique value already exists.', 409];
+    }
+    if ($sqlState === '23503') {
+        return ['Referenced record does not exist (foreign key constraint).', 422];
+    }
+    if ($sqlState === '23502') {
+        return ['A required database column cannot be null.', 422];
+    }
+    if ($sqlState === '23514') {
+        return ['A field value violates a table check constraint (e.g. ratio must be landscape, portrait, or square).', 422];
+    }
+    if ($sqlState === '22P02') {
+        return ['Invalid value format for one of the columns.', 422];
+    }
+
+    return [$msg, 500];
+}
+
+/**
+ * Handles create, update, and delete mutations against public PostgreSQL tables.
+ */
+function handleDatabaseMutation(string $action, array $input): never
+{
+    $table = trim((string) ($input['table'] ?? ''));
+    if ($table === '' || !preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $table)) {
+        jsonResponse(['error' => 'Valid table name is required.'], 400);
+    }
+
+    try {
+        $pdo = getDbConnection(true);
+        $schemas = getPublicTableSchemas($pdo);
+
+        if (!isset($schemas[$table])) {
+            jsonResponse(['error' => "Table '$table' was not found in the public schema."], 404);
+        }
+
+        $tableSchema = $schemas[$table];
+        $columnsMeta = $tableSchema['columns'];
+        $pkColumn = $tableSchema['primaryKey'];
+        $qualified = sprintf('"public"."%s"', $table);
+
+        if ($action === 'delete') {
+            $pkValue = $input['pkValue'] ?? $input['id'] ?? null;
+            if ($pkValue === null || $pkValue === '') {
+                jsonResponse(['error' => 'Primary key value is required to delete a record.'], 400);
+            }
+
+            $pkMeta = $columnsMeta[$pkColumn] ?? ['name' => $pkColumn, 'dataType' => 'integer', 'udtName' => 'int4', 'nullable' => false, 'hasDefault' => false];
+            [$coercedPk, $pkType] = coerceColumnValue($pkValue, $pkMeta);
+
+            $stmt = $pdo->prepare(sprintf('DELETE FROM %s WHERE "%s" = :pk RETURNING "%s"', $qualified, $pkColumn, $pkColumn));
+            $stmt->bindValue(':pk', $coercedPk, $pkType);
+            $stmt->execute();
+            $deleted = $stmt->fetchColumn();
+
+            if ($deleted === false) {
+                jsonResponse(['error' => 'Record not found or already deleted.'], 404);
+            }
+
+            jsonResponse([
+                'message' => "Deleted record from $table.",
+                'deletedId' => $deleted,
+            ]);
+        }
+
+        $rowData = $input['data'] ?? null;
+        if (!is_array($rowData)) {
+            jsonResponse(['error' => 'Row data object is required.'], 400);
+        }
+
+        if ($action === 'create') {
+            $insertCols = [];
+            $placeholders = [];
+            $bindings = [];
+
+            foreach ($columnsMeta as $colName => $meta) {
+                $provided = array_key_exists($colName, $rowData);
+                $rawVal = $provided ? $rowData[$colName] : null;
+
+                // Skip auto-generated columns when omitted or empty
+                if ($meta['isAuto'] && (!$provided || $rawVal === '' || $rawVal === null)) {
+                    continue;
+                }
+
+                if (!$provided) {
+                    if (!$meta['nullable'] && !$meta['hasDefault']) {
+                        jsonResponse(['error' => "Field '$colName' is required."], 422);
+                    }
+                    continue;
+                }
+
+                if ($rawVal === '' && $meta['hasDefault'] && !$meta['nullable']) {
+                    continue;
+                }
+
+                [$coercedVal, $pdoType] = coerceColumnValue($rawVal, $meta);
+                $param = ':col_' . $colName;
+                $insertCols[] = '"' . $colName . '"';
+                $placeholders[] = $param;
+                $bindings[] = [$param, $coercedVal, $pdoType];
+            }
+
+            if (empty($insertCols)) {
+                $sql = sprintf('INSERT INTO %s DEFAULT VALUES RETURNING *', $qualified);
+            } else {
+                $sql = sprintf(
+                    'INSERT INTO %s (%s) VALUES (%s) RETURNING *',
+                    $qualified,
+                    implode(', ', $insertCols),
+                    implode(', ', $placeholders)
+                );
+            }
+
+            $stmt = $pdo->prepare($sql);
+            foreach ($bindings as [$param, $val, $pdoType]) {
+                $stmt->bindValue($param, $val, $pdoType);
+            }
+            $stmt->execute();
+            $created = $stmt->fetch() ?: [];
+
+            $normalized = [];
+            foreach ($created as $k => $v) {
+                $normalized[$k] = normalizeCellValue($v);
+            }
+
+            jsonResponse([
+                'message' => "Added record to $table.",
+                'row' => $normalized,
+            ], 201);
+        }
+
+        if ($action === 'update') {
+            $pkValue = $input['pkValue'] ?? $input['id'] ?? ($rowData[$pkColumn] ?? null);
+            if ($pkValue === null || $pkValue === '') {
+                jsonResponse(['error' => 'Primary key value is required to update a record.'], 400);
+            }
+
+            $setClauses = [];
+            $bindings = [];
+
+            foreach ($columnsMeta as $colName => $meta) {
+                if ($colName === $pkColumn || !array_key_exists($colName, $rowData)) {
+                    continue;
+                }
+                if ($colName === 'created_at') {
+                    continue;
+                }
+
+                [$coercedVal, $pdoType] = coerceColumnValue($rowData[$colName], $meta);
+                $param = ':col_' . $colName;
+                $setClauses[] = sprintf('"%s" = %s', $colName, $param);
+                $bindings[] = [$param, $coercedVal, $pdoType];
+            }
+
+            if (empty($setClauses)) {
+                jsonResponse(['error' => 'No editable fields were provided to update.'], 400);
+            }
+
+            $pkMeta = $columnsMeta[$pkColumn] ?? ['name' => $pkColumn, 'dataType' => 'integer', 'udtName' => 'int4', 'nullable' => false, 'hasDefault' => false];
+            [$coercedPk, $pkType] = coerceColumnValue($pkValue, $pkMeta);
+
+            $sql = sprintf(
+                'UPDATE %s SET %s WHERE "%s" = :__pk_value RETURNING *',
+                $qualified,
+                implode(', ', $setClauses),
+                $pkColumn
+            );
+
+            $stmt = $pdo->prepare($sql);
+            foreach ($bindings as [$param, $val, $pdoType]) {
+                $stmt->bindValue($param, $val, $pdoType);
+            }
+            $stmt->bindValue(':__pk_value', $coercedPk, $pkType);
+            $stmt->execute();
+
+            $updated = $stmt->fetch();
+            if (!$updated) {
+                jsonResponse(['error' => 'Record not found.'], 404);
+            }
+
+            $normalized = [];
+            foreach ($updated as $k => $v) {
+                $normalized[$k] = normalizeCellValue($v);
+            }
+
+            jsonResponse([
+                'message' => "Updated record in $table.",
+                'row' => $normalized,
+            ]);
+        }
+
+        jsonResponse(['error' => "Unsupported action '$action'."], 400);
+    } catch (InvalidArgumentException $e) {
+        jsonResponse(['error' => $e->getMessage()], 422);
+    } catch (PDOException $e) {
+        [$friendly, $code] = formatPgError($e);
+        jsonResponse(['error' => $friendly], $code);
+    }
+}
+
+$action = strtolower(trim((string) ($input['action'] ?? 'inspect')));
+if ($method === 'DELETE') {
+    $action = 'delete';
+} elseif ($method === 'PUT' || $method === 'PATCH') {
+    $action = 'update';
+}
+
+if (in_array($action, ['create', 'update', 'delete'], true)) {
+    handleDatabaseMutation($action, $input);
 }
 
 /**
@@ -204,17 +565,7 @@ function collectDatabaseStorage(): array
              ORDER BY pg_total_relation_size(relid) DESC, relname ASC"
         )->fetchAll();
 
-        // Fetch column definitions for all public tables in one round-trip
-        $columnsByTable = [];
-        $colRows = $pdo->query(
-            "SELECT table_name, column_name
-             FROM information_schema.columns
-             WHERE table_schema = 'public'
-             ORDER BY table_name ASC, ordinal_position ASC"
-        )->fetchAll();
-        foreach ($colRows as $colRow) {
-            $columnsByTable[$colRow['table_name']][] = $colRow['column_name'];
-        }
+        $tableSchemas = getPublicTableSchemas($pdo);
 
         $tables = [];
         $tableData = [];
@@ -229,15 +580,19 @@ function collectDatabaseStorage(): array
             $validIdentifier = preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $schema)
                 && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $table);
 
+            $schemaInfo = $tableSchemas[$table] ?? ['primaryKey' => 'id', 'columns' => []];
+            $columnsMeta = array_values($schemaInfo['columns']);
+            $columns = array_keys($schemaInfo['columns']);
+            $pkColumn = $schemaInfo['primaryKey'];
+
             $exactRows = (int) $row['estimated_rows'];
-            $columns = $columnsByTable[$table] ?? [];
             $rows = [];
 
             if ($validIdentifier) {
                 $qualified = sprintf('"%s"."%s"', $schema, $table);
                 $exactRows = (int) $pdo->query("SELECT COUNT(*) FROM $qualified")->fetchColumn();
 
-                $orderClause = in_array('id', $columns, true) ? ' ORDER BY "id" ASC' : '';
+                $orderClause = in_array($pkColumn, $columns, true) ? sprintf(' ORDER BY "%s" ASC', $pkColumn) : '';
                 $dataStmt = $pdo->query("SELECT * FROM $qualified$orderClause LIMIT $rowLimit");
                 $rawRecords = $dataStmt->fetchAll();
 
@@ -269,9 +624,11 @@ function collectDatabaseStorage(): array
             $tableData[] = [
                 'schema' => $schema,
                 'name' => $table,
+                'primaryKey' => $pkColumn,
                 'totalRows' => $exactRows,
                 'returnedRows' => count($rows),
                 'columns' => $columns,
+                'columnMeta' => $columnsMeta,
                 'rows' => $rows,
             ];
         }

@@ -57,7 +57,7 @@ function applyCors(): void
 {
     loadEnvFile(dirname(__DIR__) . '/.env');
 
-    $rawOrigins = getenv('CORS_ALLOWED_ORIGIN') ?: 'http://localhost:3000,http://127.0.0.1:3000';
+    $rawOrigins = getenv('CORS_ALLOWED_ORIGIN') ?: '*';
     $allowedOrigins = array_values(array_filter(array_map('trim', explode(',', $rawOrigins))));
     $requestOrigin = $_SERVER['HTTP_ORIGIN'] ?? '';
 
@@ -71,7 +71,7 @@ function applyCors(): void
         header('Vary: Origin');
     }
 
-    header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+    header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
     header('Access-Control-Allow-Headers: Content-Type, Accept, Authorization, X-Requested-With, X-Db-Pass');
     header('Access-Control-Max-Age: 86400');
     header('Content-Type: application/json; charset=utf-8');
