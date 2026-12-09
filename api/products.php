@@ -6,7 +6,7 @@ require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
-    jsonResponse(['error' => 'Method not allowed. Use GET.'], 405);
+    jsonError('Method not allowed. Use GET.', 405);
 }
 
 /**
@@ -57,12 +57,19 @@ $categories = [
     ['id' => 'succulent', 'label' => 'Succulents', 'description' => 'Sculptural forms for a sunny sill'],
 ];
 
+$allowedCategories = ['all', 'tropical', 'foliage', 'flowering', 'succulent'];
+$allowedSorts = ['curated', 'az', 'easy', 'light'];
+
 try {
     $pdo = getDbConnection();
 
     // Single plant lookup by slug
     $slug = trim((string) ($_GET['slug'] ?? $_GET['id'] ?? ''));
     if ($slug !== '') {
+        if (!preg_match('/^[a-z0-9-]+$/i', $slug)) {
+            jsonError('Invalid plant identifier format.', 400);
+        }
+
         $stmt = $pdo->prepare(
             'SELECT id, slug, name, latin, image, alt, blurb, description, long_description,
                     difficulty, light, water, humidity, temperature, category, category_label,
@@ -75,10 +82,10 @@ try {
         $row = $stmt->fetch();
 
         if (!$row) {
-            jsonResponse(['error' => 'Plant not found.'], 404);
+            jsonError('Plant not found.', 404);
         }
 
-        jsonResponse(['data' => formatPlantRow($row)]);
+        jsonSuccess(formatPlantRow($row), 'Plant retrieved successfully.');
     }
 
     // Filtered list query
@@ -86,6 +93,30 @@ try {
     $search = trim((string) ($_GET['search'] ?? $_GET['q'] ?? ''));
     $sort = trim((string) ($_GET['sort'] ?? 'curated'));
     $featuredParam = $_GET['featured'] ?? null;
+
+    if ($category !== '' && !in_array($category, $allowedCategories, true)) {
+        jsonError('Invalid category filter.', 400);
+    }
+    if ($sort !== '' && !in_array($sort, $allowedSorts, true)) {
+        jsonError('Invalid sort option.', 400);
+    }
+
+    $limit = null;
+    $page = 1;
+    if (isset($_GET['limit']) && $_GET['limit'] !== '') {
+        $rawLimit = filter_var($_GET['limit'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 100]]);
+        if ($rawLimit === false) {
+            jsonError('Limit must be an integer between 1 and 100.', 400);
+        }
+        $limit = $rawLimit;
+    }
+    if (isset($_GET['page']) && $_GET['page'] !== '') {
+        $rawPage = filter_var($_GET['page'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($rawPage === false) {
+            jsonError('Page must be a positive integer.', 400);
+        }
+        $page = $rawPage;
+    }
 
     $conditions = [];
     $params = [];
@@ -97,9 +128,10 @@ try {
 
     if ($featuredParam !== null && $featuredParam !== '') {
         $isFeatured = filter_var($featuredParam, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
-        if ($isFeatured !== null) {
-            $conditions[] = $isFeatured ? 'featured = TRUE' : 'featured = FALSE';
+        if ($isFeatured === null) {
+            jsonError('Invalid featured filter value.', 400);
         }
+        $conditions[] = $isFeatured ? 'featured = TRUE' : 'featured = FALSE';
     }
 
     if ($search !== '') {
@@ -121,31 +153,49 @@ try {
         default => 'sort_order ASC, id ASC',
     };
 
+    $whereSql = !empty($conditions) ? ' WHERE ' . implode(' AND ', $conditions) : '';
+
+    $countStmt = $pdo->prepare('SELECT COUNT(*) FROM plants' . $whereSql);
+    foreach ($params as $key => $value) {
+        $countStmt->bindValue($key, $value, PDO::PARAM_STR);
+    }
+    $countStmt->execute();
+    $totalMatching = (int) $countStmt->fetchColumn();
+
     $sql = 'SELECT id, slug, name, latin, image, alt, blurb, description, long_description,
                    difficulty, light, water, humidity, temperature, category, category_label,
                    tags, featured, beginner_friendly, low_light, size, care_note, credit
-            FROM plants';
+            FROM plants' . $whereSql . ' ORDER BY ' . $orderBy;
 
-    if (!empty($conditions)) {
-        $sql .= ' WHERE ' . implode(' AND ', $conditions);
+    if ($limit !== null) {
+        $offset = ($page - 1) * $limit;
+        $sql .= ' LIMIT :limit OFFSET :offset';
     }
 
-    $sql .= ' ORDER BY ' . $orderBy;
-
     $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
+    foreach ($params as $key => $value) {
+        $stmt->bindValue($key, $value, PDO::PARAM_STR);
+    }
+    if ($limit !== null) {
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', ($page - 1) * $limit, PDO::PARAM_INT);
+    }
+
+    $stmt->execute();
     $rows = $stmt->fetchAll();
 
     $plants = array_map('formatPlantRow', $rows);
 
-    jsonResponse([
-        'data' => $plants,
+    jsonSuccess($plants, 'Products retrieved successfully.', [
         'meta' => [
-            'total' => count($plants),
+            'total' => $totalMatching,
+            'count' => count($plants),
+            'page' => $page,
+            'limit' => $limit,
             'categories' => $categories,
         ],
     ]);
 } catch (PDOException $e) {
     error_log('Products API error: ' . $e->getMessage());
-    jsonResponse(['error' => 'Failed to load the plant collection.'], 500);
+    jsonError('Failed to load the plant collection.', 500);
 }

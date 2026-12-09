@@ -6,7 +6,7 @@ require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
-    jsonResponse(['error' => 'Method not allowed. Use POST.'], 405);
+    jsonError('Method not allowed. Use POST.', 405);
 }
 
 $rawBody = file_get_contents('php://input');
@@ -15,13 +15,19 @@ $input = [];
 if ($rawBody !== false && trim($rawBody) !== '') {
     $decoded = json_decode($rawBody, true);
     if (!is_array($decoded)) {
-        jsonResponse(['error' => 'Invalid JSON request body.'], 400);
+        jsonError('Invalid JSON request body.', 400);
     }
     $input = $decoded;
 } elseif (!empty($_POST)) {
     $input = $_POST;
 } else {
-    jsonResponse(['error' => 'Request body is required.'], 400);
+    jsonError('Request body is required.', 400);
+}
+
+// Honeypot spam check (bots filling hidden fields)
+$honeypot = trim((string) ($input['website'] ?? $input['company'] ?? ''));
+if ($honeypot !== '') {
+    jsonError('Unable to process this submission.', 422);
 }
 
 $name = trim((string) ($input['name'] ?? ''));
@@ -29,6 +35,10 @@ $email = trim((string) ($input['email'] ?? ''));
 $subject = trim((string) ($input['subject'] ?? ''));
 $message = trim((string) ($input['message'] ?? ''));
 $plantSlug = trim((string) ($input['plantSlug'] ?? $input['plant_slug'] ?? ''));
+
+// Strip control characters from single-line header-like fields
+$name = preg_replace('/[\r\n\t]+/', ' ', $name) ?? $name;
+$subject = preg_replace('/[\r\n\t]+/', ' ', $subject) ?? $subject;
 
 function strLength(string $value): int
 {
@@ -68,14 +78,42 @@ if ($message === '') {
 }
 
 if (!empty($errors)) {
-    jsonResponse([
-        'error' => 'Please check the highlighted fields.',
-        'errors' => $errors,
-    ], 422);
+    jsonError('Please check the highlighted fields.', 422, ['errors' => $errors]);
+}
+
+function getClientIp(): ?string
+{
+    $forwarded = trim((string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+    if ($forwarded !== '') {
+        $parts = explode(',', $forwarded);
+        $candidate = trim($parts[0]);
+        if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+            return $candidate;
+        }
+    }
+    $remote = $_SERVER['REMOTE_ADDR'] ?? null;
+    return ($remote !== null && filter_var($remote, FILTER_VALIDATE_IP)) ? $remote : null;
 }
 
 try {
     $pdo = getDbConnection();
+    $ipAddress = getClientIp();
+
+    // Database-backed rate limit: max 5 enquiries per IP in 10 minutes
+    if ($ipAddress !== null) {
+        $rateStmt = $pdo->prepare(
+            "SELECT COUNT(*)
+             FROM contact_inquiries
+             WHERE ip_address = :ip
+               AND created_at > NOW() - INTERVAL '10 minutes'"
+        );
+        $rateStmt->execute([':ip' => $ipAddress]);
+        if ((int) $rateStmt->fetchColumn() >= 5) {
+            jsonError('You have sent several enquiries recently. Please wait a few minutes before sending another.', 429);
+        }
+    }
+
+    $pdo->beginTransaction();
 
     $resolvedPlantSlug = null;
     if ($plantSlug !== '') {
@@ -86,8 +124,6 @@ try {
             $resolvedPlantSlug = $foundSlug;
         }
     }
-
-    $ipAddress = $_SERVER['REMOTE_ADDR'] ?? null;
 
     $stmt = $pdo->prepare(
         'INSERT INTO contact_inquiries (name, email, subject, message, plant_slug, ip_address)
@@ -105,19 +141,20 @@ try {
     ]);
 
     $created = $stmt->fetch();
+    $pdo->commit();
 
-    jsonResponse([
-        'message' => 'Thank you — your note has been received by the studio.',
-        'data' => [
-            'id' => isset($created['id']) ? (int) $created['id'] : null,
-            'name' => $name,
-            'email' => $email,
-            'subject' => $subject,
-            'plantSlug' => $resolvedPlantSlug,
-            'createdAt' => $created['created_at'] ?? null,
-        ],
-    ], 201);
+    jsonSuccess([
+        'id' => isset($created['id']) ? (int) $created['id'] : null,
+        'name' => $name,
+        'email' => $email,
+        'subject' => $subject,
+        'plantSlug' => $resolvedPlantSlug,
+        'createdAt' => $created['created_at'] ?? null,
+    ], 'Thank you — your note has been received by the studio.', [], 201);
 } catch (PDOException $e) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
     error_log('Contact API error: ' . $e->getMessage());
-    jsonResponse(['error' => 'Unable to save your enquiry right now. Please try again shortly.'], 500);
+    jsonError('Unable to save your enquiry right now. Please try again shortly.', 500);
 }

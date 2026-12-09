@@ -7,7 +7,7 @@ require_once __DIR__ . '/../config/database.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if (!in_array($method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], true)) {
-    jsonResponse(['error' => 'Method not allowed.'], 405);
+    jsonError('Method not allowed.', 405);
 }
 
 $input = [];
@@ -16,20 +16,33 @@ if ($method !== 'GET') {
     if ($rawBody !== false && trim($rawBody) !== '') {
         $decoded = json_decode($rawBody, true);
         if (!is_array($decoded)) {
-            jsonResponse(['error' => 'Invalid JSON request body.'], 400);
+            jsonError('Invalid JSON request body.', 400);
         }
         $input = $decoded;
     }
 }
 
-// Verify password before exposing or mutating database contents
+// Verify password strictly from environment variables before exposing or mutating database contents
 $providedPassword = (string) ($_SERVER['HTTP_X_DB_PASS'] ?? ($input['password'] ?? ''));
-$expectedPassword = getenv('DB_ADMIN_PASSWORD') ?: ($_ENV['DB_ADMIN_PASSWORD'] ?? 'terrorbhai');
+$expectedHash = envVar('DB_ADMIN_PASSWORD_HASH');
+$expectedPlain = envVar('DB_ADMIN_PASSWORD');
 
-if ($providedPassword === '' || !hash_equals($expectedPassword, $providedPassword)) {
-    jsonResponse([
-        'error' => 'Incorrect password. Access to the studio database is locked.',
-    ], 401);
+if ($expectedHash === '' && $expectedPlain === '') {
+    error_log('DB inspector error: DB_ADMIN_PASSWORD (or DB_ADMIN_PASSWORD_HASH) is not configured.');
+    jsonError('Database inspector authentication is not configured on the server.', 503);
+}
+
+$authorized = false;
+if ($providedPassword !== '') {
+    if ($expectedHash !== '') {
+        $authorized = password_verify($providedPassword, $expectedHash);
+    } elseif ($expectedPlain !== '') {
+        $authorized = hash_equals($expectedPlain, $providedPassword);
+    }
+}
+
+if (!$authorized) {
+    jsonError('Incorrect password. Access to the studio database is locked.', 401);
 }
 
 /**
@@ -337,7 +350,8 @@ function formatPgError(PDOException $e): array
         return ['Invalid value format for one of the columns.', 422];
     }
 
-    return [$msg, 500];
+    error_log('DB mutation error: ' . $msg);
+    return ['Database operation failed.', 500];
 }
 
 /**
@@ -534,9 +548,9 @@ if (in_array($action, ['create', 'update', 'delete'], true)) {
 }
 
 /**
- * Queries PostgreSQL total database storage, per-table sizes, and available rows per table.
+ * Queries PostgreSQL total database storage, per-table sizes, and rows for the active table.
  */
-function collectDatabaseStorage(): array
+function collectDatabaseStorage(?string $requestedTable = null): array
 {
     try {
         $pdo = getDbConnection(true);
@@ -567,6 +581,17 @@ function collectDatabaseStorage(): array
 
         $tableSchemas = getPublicTableSchemas($pdo);
 
+        // Determine which single table to load rows for (avoids N*2 remote round-trips)
+        $availableNames = array_map(static fn (array $r): string => $r['table_name'], $tableRows);
+        $activeTableName = null;
+        if ($requestedTable !== null && in_array($requestedTable, $availableNames, true)) {
+            $activeTableName = $requestedTable;
+        } elseif (in_array('plants', $availableNames, true)) {
+            $activeTableName = 'plants';
+        } elseif (!empty($availableNames)) {
+            $activeTableName = $availableNames[0];
+        }
+
         $tables = [];
         $tableData = [];
         $totalRows = 0;
@@ -585,10 +610,11 @@ function collectDatabaseStorage(): array
             $columns = array_keys($schemaInfo['columns']);
             $pkColumn = $schemaInfo['primaryKey'];
 
-            $exactRows = (int) $row['estimated_rows'];
+            $exactRows = max(0, (int) $row['estimated_rows']);
             $rows = [];
+            $isLoaded = false;
 
-            if ($validIdentifier) {
+            if ($validIdentifier && $table === $activeTableName) {
                 $qualified = sprintf('"%s"."%s"', $schema, $table);
                 $exactRows = (int) $pdo->query("SELECT COUNT(*) FROM $qualified")->fetchColumn();
 
@@ -603,6 +629,7 @@ function collectDatabaseStorage(): array
                     }
                     $rows[] = $normalized;
                 }
+                $isLoaded = true;
             }
 
             $totalBytes = (int) $row['total_bytes'];
@@ -627,6 +654,7 @@ function collectDatabaseStorage(): array
                 'primaryKey' => $pkColumn,
                 'totalRows' => $exactRows,
                 'returnedRows' => count($rows),
+                'loaded' => $isLoaded,
                 'columns' => $columns,
                 'columnMeta' => $columnsMeta,
                 'rows' => $rows,
@@ -644,14 +672,16 @@ function collectDatabaseStorage(): array
             'tablesPretty' => formatBytes($tablesTotalBytes),
             'tableCount' => count($tables),
             'totalRows' => $totalRows,
+            'activeTable' => $activeTableName,
             'tables' => $tables,
             'tableData' => $tableData,
         ];
     } catch (PDOException $e) {
+        error_log('DB inspector connection error: ' . $e->getMessage());
         return [
             'connected' => false,
-            'error' => $e->getMessage(),
-            'name' => getenv('DB_NAME') ?: 'postgres',
+            'error' => 'Unable to query PostgreSQL database.',
+            'name' => envVar('DB_NAME', 'postgres'),
             'version' => null,
             'totalBytes' => 0,
             'totalPretty' => '0 B',
@@ -659,19 +689,23 @@ function collectDatabaseStorage(): array
             'tablesPretty' => '0 B',
             'tableCount' => 0,
             'totalRows' => 0,
+            'activeTable' => null,
             'tables' => [],
             'tableData' => [],
         ];
     }
 }
 
+$requestedTable = isset($input['table']) ? trim((string) $input['table']) : (isset($_GET['table']) ? trim((string) $_GET['table']) : null);
+if ($requestedTable === '') {
+    $requestedTable = null;
+}
+
 $parentRoot = dirname(__DIR__, 2);
 $projectRoot = is_dir($parentRoot . '/src') ? $parentRoot : dirname(__DIR__);
 
-jsonResponse([
-    'data' => [
-        'generatedAt' => gmdate('c'),
-        'database' => collectDatabaseStorage(),
-        'files' => collectProjectFiles($projectRoot),
-    ],
-]);
+jsonSuccess([
+    'generatedAt' => gmdate('c'),
+    'database' => collectDatabaseStorage($requestedTable),
+    'files' => collectProjectFiles($projectRoot),
+], 'Database and workspace storage retrieved.');

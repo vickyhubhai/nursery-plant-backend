@@ -81,6 +81,76 @@ CREATE TABLE IF NOT EXISTS admin_logs (
 
 CREATE INDEX IF NOT EXISTS idx_admin_logs_created_at ON admin_logs (created_at DESC);
 
+CREATE TABLE IF NOT EXISTS services (
+    id SERIAL PRIMARY KEY,
+    number VARCHAR(10) NOT NULL UNIQUE,
+    title VARCHAR(180) NOT NULL,
+    strapline VARCHAR(220) NOT NULL,
+    description TEXT NOT NULL,
+    image VARCHAR(255) NOT NULL,
+    alt TEXT NOT NULL,
+    points JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_services_sort_order ON services (sort_order);
+
+-- Seed Services (5 curated atelier services)
+INSERT INTO services (number, title, strapline, description, image, alt, points, sort_order)
+VALUES
+(
+    '01',
+    'Indoor plant consultation',
+    'The right plant, in the right place',
+    'We read the light, the scale and the rhythm of your space, then suggest plants that will genuinely thrive there. A calm, practical starting point — whether it is one considered corner or a whole home.',
+    '/images/service-consult.webp',
+    'A bright modern room layered with large monstera and philodendron plants',
+    '["Light and aspect assessment", "Plant selection and placement", "A considered materials palette"]'::jsonb,
+    1
+),
+(
+    '02',
+    'Plant care guidance',
+    'Confidence, one watering at a time',
+    'Clear, honest guidance for the plants you already have. We translate care labels into a simple routine, troubleshoot unhappy leaves, and help you understand what your plant is telling you.',
+    '/images/service-care.webp',
+    'Hands repotting a healthy houseplant on a work table',
+    '["Watering and feeding rhythms", "Repotting and soil guidance", "Troubleshooting plant health"]'::jsonb,
+    2
+),
+(
+    '03',
+    'Home & office greenery',
+    'Living texture for working spaces',
+    'Layered greenery for homes, studios and shared workplaces. We plan for light, maintenance and the way people actually move through a space, so the planting feels inevitable rather than added on.',
+    '/images/service-office.webp',
+    'Modern living room with collected potted plants and natural furniture',
+    '["Space-by-space planting plans", "Low-maintenance arrangements", "Care routines for teams"]'::jsonb,
+    3
+),
+(
+    '04',
+    'Plant styling & arrangement',
+    'Composition, not decoration',
+    'An editorial eye on pots, levels and foliage. We bring together form, texture and scale to create a considered arrangement — the kind that looks slowly collected over time.',
+    '/images/service-arrange.webp',
+    'Indoor plants arranged with character along a warmly lit shelf',
+    '["Pot and planter direction", "Grouping and composition", "Styling for shelves and corners"]'::jsonb,
+    4
+),
+(
+    '05',
+    'Gardening support',
+    'A little guidance, close to home',
+    'Seasonal support for balconies, terraces and the garden beyond the window. Thoughtful practical help for soil, pruning and the small habits that keep a garden growing well.',
+    '/images/service-garden.webp',
+    'A gardener carefully transplanting a green plant into a new pot',
+    '["Seasonal care conversations", "Pruning and soil guidance", "Balcony and terrace planting"]'::jsonb,
+    5
+)
+ON CONFLICT (number) DO NOTHING;
+
 -- Seed Plants (11 curated atelier plants)
 INSERT INTO plants (
     slug, name, latin, image, alt, blurb, description, long_description,
