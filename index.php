@@ -12,5 +12,6 @@ jsonResponse([
         '/api/gallery.php',
         '/api/contact.php',
         '/api/db.php',
+        '/api/admin.php',
     ],
 ]);

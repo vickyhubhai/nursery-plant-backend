@@ -57,11 +57,29 @@ CREATE TABLE IF NOT EXISTS contact_inquiries (
     subject VARCHAR(255) NOT NULL,
     message TEXT NOT NULL,
     plant_slug VARCHAR(120) NULL REFERENCES plants (slug) ON DELETE SET NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'new',
+    admin_notes TEXT NULL,
     ip_address VARCHAR(45) NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'new';
+ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS admin_notes TEXT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_contact_created_at ON contact_inquiries (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_logs (
+    id SERIAL PRIMARY KEY,
+    admin_email VARCHAR(255) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    entity_type VARCHAR(60) NULL,
+    entity_id VARCHAR(120) NULL,
+    details TEXT NULL,
+    ip_address VARCHAR(45) NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_logs_created_at ON admin_logs (created_at DESC);
 
 -- Seed Plants (11 curated atelier plants)
 INSERT INTO plants (
