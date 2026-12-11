@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/schema_bootstrap.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
     jsonError('Method not allowed. Use POST.', 405);
@@ -32,12 +33,14 @@ if ($honeypot !== '') {
 
 $name = trim((string) ($input['name'] ?? ''));
 $email = trim((string) ($input['email'] ?? ''));
+$phone = trim((string) ($input['phone'] ?? ''));
 $subject = trim((string) ($input['subject'] ?? ''));
 $message = trim((string) ($input['message'] ?? ''));
 $plantSlug = trim((string) ($input['plantSlug'] ?? $input['plant_slug'] ?? ''));
 
 // Strip control characters from single-line header-like fields
 $name = preg_replace('/[\r\n\t]+/', ' ', $name) ?? $name;
+$phone = preg_replace('/[\r\n\t]+/', ' ', $phone) ?? $phone;
 $subject = preg_replace('/[\r\n\t]+/', ' ', $subject) ?? $subject;
 
 function strLength(string $value): int
@@ -59,6 +62,10 @@ if ($email === '') {
     $errors['email'] = 'Please add an email address.';
 } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL) || strLength($email) > 255) {
     $errors['email'] = 'Please enter a valid email address.';
+}
+
+if ($phone !== '' && (!preg_match('/^[+\d\s().-]{7,30}$/', $phone))) {
+    $errors['phone'] = 'Please enter a valid phone number, or leave it blank.';
 }
 
 if ($subject === '') {
@@ -97,6 +104,7 @@ function getClientIp(): ?string
 
 try {
     $pdo = getDbConnection();
+    ensureVerdantSchema($pdo);
     $ipAddress = getClientIp();
 
     // Database-backed rate limit: max 5 enquiries per IP in 10 minutes
@@ -126,14 +134,15 @@ try {
     }
 
     $stmt = $pdo->prepare(
-        'INSERT INTO contact_inquiries (name, email, subject, message, plant_slug, ip_address)
-         VALUES (:name, :email, :subject, :message, :plant_slug, :ip_address)
+        'INSERT INTO contact_inquiries (name, email, phone, subject, message, plant_slug, ip_address)
+         VALUES (:name, :email, :phone, :subject, :message, :plant_slug, :ip_address)
          RETURNING id, created_at'
     );
 
     $stmt->execute([
         ':name' => $name,
         ':email' => $email,
+        ':phone' => $phone !== '' ? $phone : null,
         ':subject' => $subject,
         ':message' => $message,
         ':plant_slug' => $resolvedPlantSlug,

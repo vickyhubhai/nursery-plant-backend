@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/schema_bootstrap.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     jsonError('Method not allowed. Use GET.', 405);
@@ -65,6 +66,7 @@ function ensureServicesTable(PDO $pdo): void
 try {
     $pdo = getDbConnection();
     ensureServicesTable($pdo);
+    ensureVerdantSchema($pdo);
 
     $limit = 0;
     if (isset($_GET['limit']) && $_GET['limit'] !== '') {
@@ -75,8 +77,9 @@ try {
         $limit = $rawLimit;
     }
 
-    $sql = 'SELECT id, number, title, strapline, description, image, alt, points
+    $sql = 'SELECT id, number, title, strapline, description, image, alt, points, meta_title, meta_description
             FROM services
+            WHERE visible = TRUE
             ORDER BY sort_order ASC, number ASC, id ASC';
 
     if ($limit > 0) {
@@ -101,6 +104,8 @@ try {
             'image' => $row['image'],
             'alt' => $row['alt'],
             'points' => is_array($points) ? $points : [],
+            'metaTitle' => $row['meta_title'] ?? null,
+            'metaDescription' => $row['meta_description'] ?? null,
         ];
     }, $rows);
 

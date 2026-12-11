@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS contact_inquiries (
     id SERIAL PRIMARY KEY,
     name VARCHAR(120) NOT NULL,
     email VARCHAR(255) NOT NULL,
+    phone VARCHAR(30) NULL,
     subject VARCHAR(255) NOT NULL,
     message TEXT NOT NULL,
     plant_slug VARCHAR(120) NULL REFERENCES plants (slug) ON DELETE SET NULL,
@@ -63,8 +64,96 @@ CREATE TABLE IF NOT EXISTS contact_inquiries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS phone VARCHAR(30) NULL;
 ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'new';
 ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS admin_notes TEXT NULL;
+
+ALTER TABLE plants ADD COLUMN IF NOT EXISTS visible BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE plants ADD COLUMN IF NOT EXISTS meta_title VARCHAR(180) NULL;
+ALTER TABLE plants ADD COLUMN IF NOT EXISTS meta_description TEXT NULL;
+
+ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS visible BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE services ADD COLUMN IF NOT EXISTS visible BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE services ADD COLUMN IF NOT EXISTS meta_title VARCHAR(180) NULL;
+ALTER TABLE services ADD COLUMN IF NOT EXISTS meta_description TEXT NULL;
+
+CREATE TABLE IF NOT EXISTS plant_categories (
+    id SERIAL PRIMARY KEY,
+    slug VARCHAR(60) NOT NULL UNIQUE,
+    label VARCHAR(80) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    image VARCHAR(255) NOT NULL DEFAULT '/images/gallery-vines.webp',
+    visible BOOLEAN NOT NULL DEFAULT TRUE,
+    meta_title VARCHAR(180) NULL,
+    meta_description TEXT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faqs (
+    id SERIAL PRIMARY KEY,
+    question VARCHAR(255) NOT NULL UNIQUE,
+    answer TEXT NOT NULL,
+    category VARCHAR(60) NOT NULL DEFAULT 'care',
+    visible BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS blog_posts (
+    id SERIAL PRIMARY KEY,
+    slug VARCHAR(140) NOT NULL UNIQUE,
+    title VARCHAR(200) NOT NULL,
+    author VARCHAR(120) NOT NULL DEFAULT 'Verdant Studio',
+    category VARCHAR(80) NOT NULL DEFAULT 'Plant Care',
+    excerpt TEXT NOT NULL,
+    content JSONB NOT NULL DEFAULT '[]'::jsonb,
+    featured_image VARCHAR(255) NOT NULL DEFAULT '/images/gallery-greenhouse.webp',
+    alt TEXT NOT NULL DEFAULT '',
+    published BOOLEAN NOT NULL DEFAULT TRUE,
+    meta_title VARCHAR(180) NULL,
+    meta_description TEXT NULL,
+    published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS testimonials (
+    id SERIAL PRIMARY KEY,
+    author_name VARCHAR(120) NOT NULL,
+    role_or_context VARCHAR(160) NOT NULL DEFAULT 'Studio Visitor',
+    quote TEXT NOT NULL,
+    plant_name VARCHAR(120) NULL,
+    approved BOOLEAN NOT NULL DEFAULT FALSE,
+    ip_address VARCHAR(45) NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    name VARCHAR(120) NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'active',
+    ip_address VARCHAR(45) NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS site_settings (
+    setting_key VARCHAR(100) PRIMARY KEY,
+    setting_value TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS admin_users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    full_name VARCHAR(120) NOT NULL DEFAULT 'Studio Director',
+    role VARCHAR(60) NOT NULL DEFAULT 'Studio Director',
+    password_hash VARCHAR(255) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    last_login_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE INDEX IF NOT EXISTS idx_contact_created_at ON contact_inquiries (created_at DESC);
 

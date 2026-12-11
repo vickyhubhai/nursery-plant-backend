@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/auth.php';
+require_once __DIR__ . '/../config/schema_bootstrap.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if (!in_array($method, ['GET', 'POST'], true)) {
@@ -19,181 +21,6 @@ if ($method === 'POST') {
             jsonError('Invalid JSON request body.', 400);
         }
         $input = $decoded;
-    }
-}
-
-function base64UrlEncode(string $data): string
-{
-    return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
-}
-
-function base64UrlDecode(string $data): string|false
-{
-    $remainder = strlen($data) % 4;
-    if ($remainder > 0) {
-        $data .= str_repeat('=', 4 - $remainder);
-    }
-    return base64_decode(strtr($data, '-_', '+/'), true);
-}
-
-function getTokenSecret(): string
-{
-    $secret = envVar('ADMIN_TOKEN_SECRET');
-    if ($secret === '') {
-        error_log('Admin auth error: ADMIN_TOKEN_SECRET environment variable is not configured.');
-        jsonError('Admin authentication is not configured on the server.', 503);
-    }
-    return $secret;
-}
-
-function issueAdminToken(string $email, int $ttlSeconds = 86400): array
-{
-    $now = time();
-    $exp = $now + $ttlSeconds;
-    $payload = [
-        'sub' => $email,
-        'role' => 'Studio Director',
-        'iat' => $now,
-        'exp' => $exp,
-    ];
-    $encodedPayload = base64UrlEncode(json_encode($payload, JSON_THROW_ON_ERROR));
-    $signature = base64UrlEncode(hash_hmac('sha256', $encodedPayload, getTokenSecret(), true));
-
-    return [
-        'token' => "$encodedPayload.$signature",
-        'expiresAt' => gmdate('c', $exp),
-        'admin' => [
-            'email' => $email,
-            'role' => 'Studio Director',
-        ],
-    ];
-}
-
-function extractBearerToken(): string
-{
-    $header = $_SERVER['HTTP_AUTHORIZATION']
-        ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
-        ?? '';
-
-    if ($header === '' && function_exists('getallheaders')) {
-        $headers = getallheaders();
-        foreach ($headers as $key => $value) {
-            if (strtolower((string) $key) === 'authorization') {
-                $header = (string) $value;
-                break;
-            }
-        }
-    }
-
-    if (preg_match('/^Bearer\s+(.+)$/i', trim($header), $matches)) {
-        return trim($matches[1]);
-    }
-    return '';
-}
-
-function verifyAdminToken(string $token): ?array
-{
-    if ($token === '' || !str_contains($token, '.')) {
-        return null;
-    }
-    [$encodedPayload, $providedSig] = explode('.', $token, 2);
-    if ($encodedPayload === '' || $providedSig === '') {
-        return null;
-    }
-
-    $expectedSig = base64UrlEncode(hash_hmac('sha256', $encodedPayload, getTokenSecret(), true));
-    if (!hash_equals($expectedSig, $providedSig)) {
-        return null;
-    }
-
-    $decodedJson = base64UrlDecode($encodedPayload);
-    if ($decodedJson === false) {
-        return null;
-    }
-
-    $payload = json_decode($decodedJson, true);
-    if (!is_array($payload) || empty($payload['sub']) || empty($payload['exp'])) {
-        return null;
-    }
-
-    if ((int) $payload['exp'] < time()) {
-        return null;
-    }
-
-    return $payload;
-}
-
-function getClientIpAddress(): ?string
-{
-    $forwarded = trim((string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
-    if ($forwarded !== '') {
-        $candidate = trim(explode(',', $forwarded)[0]);
-        if (filter_var($candidate, FILTER_VALIDATE_IP)) {
-            return $candidate;
-        }
-    }
-    $remote = $_SERVER['REMOTE_ADDR'] ?? null;
-    return ($remote !== null && filter_var($remote, FILTER_VALIDATE_IP)) ? $remote : null;
-}
-
-/**
- * Ensures admin support columns/tables exist non-destructively.
- */
-function ensureAdminSchema(PDO $pdo): void
-{
-    static $initialized = false;
-    if ($initialized) {
-        return;
-    }
-
-    $pdo->exec("ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'new'");
-    $pdo->exec('ALTER TABLE contact_inquiries ADD COLUMN IF NOT EXISTS admin_notes TEXT NULL');
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS admin_logs (
-            id SERIAL PRIMARY KEY,
-            admin_email VARCHAR(255) NOT NULL,
-            action VARCHAR(80) NOT NULL,
-            entity_type VARCHAR(60) NULL,
-            entity_id VARCHAR(120) NULL,
-            details TEXT NULL,
-            ip_address VARCHAR(45) NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )"
-    );
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS services (
-            id SERIAL PRIMARY KEY,
-            number VARCHAR(10) NOT NULL UNIQUE,
-            title VARCHAR(180) NOT NULL,
-            strapline VARCHAR(220) NOT NULL,
-            description TEXT NOT NULL,
-            image VARCHAR(255) NOT NULL,
-            alt TEXT NOT NULL,
-            points JSONB NOT NULL DEFAULT '[]'::jsonb,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )"
-    );
-    $initialized = true;
-}
-
-function logAdminActivity(PDO $pdo, string $email, string $action, ?string $entityType = null, ?string $entityId = null, ?string $details = null): void
-{
-    try {
-        $stmt = $pdo->prepare(
-            'INSERT INTO admin_logs (admin_email, action, entity_type, entity_id, details, ip_address)
-             VALUES (:email, :action, :entity_type, :entity_id, :details, :ip)'
-        );
-        $stmt->execute([
-            ':email' => $email,
-            ':action' => $action,
-            ':entity_type' => $entityType,
-            ':entity_id' => $entityId,
-            ':details' => $details,
-            ':ip' => getClientIpAddress(),
-        ]);
-    } catch (Throwable $e) {
-        error_log('Admin activity log skipped: ' . $e->getMessage());
     }
 }
 
@@ -234,9 +61,12 @@ function formatPlant(array $row): array
         'featured' => filter_var($row['featured'], FILTER_VALIDATE_BOOLEAN),
         'beginnerFriendly' => filter_var($row['beginner_friendly'], FILTER_VALIDATE_BOOLEAN),
         'lowLight' => filter_var($row['low_light'], FILTER_VALIDATE_BOOLEAN),
+        'visible' => filter_var($row['visible'] ?? true, FILTER_VALIDATE_BOOLEAN),
         'size' => $row['size'],
         'careNote' => $row['care_note'],
         'credit' => $row['credit'],
+        'metaTitle' => $row['meta_title'] ?? '',
+        'metaDescription' => $row['meta_description'] ?? '',
         'sortOrder' => (int) ($row['sort_order'] ?? 0),
         'createdAt' => $row['created_at'] ?? null,
     ];
@@ -254,11 +84,6 @@ if ($action === 'login') {
     $expectedHash = envVar('ADMIN_PASSWORD_HASH');
     $expectedPlain = envVar('ADMIN_PASSWORD');
 
-    if ($expectedEmail === '' || ($expectedHash === '' && $expectedPlain === '')) {
-        error_log('Admin auth error: ADMIN_EMAIL and ADMIN_PASSWORD (or ADMIN_PASSWORD_HASH) must be configured.');
-        jsonError('Admin authentication is not configured on the server.', 503);
-    }
-
     $emailInput = strtolower(trim((string) ($input['email'] ?? '')));
     $passwordInput = (string) ($input['password'] ?? '');
 
@@ -266,7 +91,7 @@ if ($action === 'login') {
     $clientIp = getClientIpAddress();
     try {
         $pdo = getDbConnection(true);
-        ensureAdminSchema($pdo);
+        ensureVerdantSchema($pdo);
         if ($clientIp !== null) {
             $rateStmt = $pdo->prepare(
                 "SELECT COUNT(*) FROM admin_logs
@@ -283,17 +108,49 @@ if ($action === 'login') {
         error_log('Login rate-limit check skipped: ' . $e->getMessage());
     }
 
-    $validEmail = $emailInput !== '' && hash_equals($expectedEmail, $emailInput);
-    $validPass = false;
-    if ($passwordInput !== '') {
-        if ($expectedHash !== '') {
-            $validPass = password_verify($passwordInput, $expectedHash);
-        } elseif ($expectedPlain !== '') {
-            $validPass = hash_equals($expectedPlain, $passwordInput);
+    $authenticatedEmail = '';
+    $authenticatedRole = 'Studio Director';
+    $authenticated = false;
+
+    // 1. Check DB admin_users if available
+    if ($pdo instanceof PDO && $emailInput !== '' && $passwordInput !== '') {
+        try {
+            $userStmt = $pdo->prepare('SELECT id, email, role, password_hash, active FROM admin_users WHERE email = :email LIMIT 1');
+            $userStmt->execute([':email' => $emailInput]);
+            $dbAdmin = $userStmt->fetch();
+            if ($dbAdmin && filter_var($dbAdmin['active'], FILTER_VALIDATE_BOOLEAN) && password_verify($passwordInput, (string) $dbAdmin['password_hash'])) {
+                $authenticated = true;
+                $authenticatedEmail = (string) $dbAdmin['email'];
+                $authenticatedRole = (string) ($dbAdmin['role'] ?: 'Studio Editor');
+                $upd = $pdo->prepare('UPDATE admin_users SET last_login_at = NOW() WHERE id = :id');
+                $upd->execute([':id' => $dbAdmin['id']]);
+            }
+        } catch (Throwable $e) {
+            error_log('DB admin user lookup skipped: ' . $e->getMessage());
         }
     }
 
-    if (!$validEmail || !$validPass) {
+    // 2. Check .env superadmin fallback
+    if (!$authenticated && $expectedEmail !== '' && ($expectedHash !== '' || $expectedPlain !== '')) {
+        $validEmail = $emailInput !== '' && hash_equals($expectedEmail, $emailInput);
+        $validPass = false;
+        if ($passwordInput !== '') {
+            if ($expectedHash !== '') {
+                $validPass = password_verify($passwordInput, $expectedHash);
+            } elseif ($expectedPlain !== '') {
+                $validPass = hash_equals($expectedPlain, $passwordInput);
+            }
+        }
+        if ($validEmail && $validPass) {
+            $authenticated = true;
+            $authenticatedEmail = $expectedEmail;
+            $authenticatedRole = 'Studio Director';
+        }
+    } elseif (!$authenticated && $expectedEmail === '' && $expectedHash === '' && $expectedPlain === '') {
+        jsonError('Admin authentication is not configured on the server.', 503);
+    }
+
+    if (!$authenticated) {
         if ($pdo instanceof PDO) {
             logAdminActivity($pdo, $emailInput !== '' ? $emailInput : 'unknown', 'login_failed', 'session', null, 'Failed admin login attempt');
         }
@@ -301,10 +158,10 @@ if ($action === 'login') {
     }
 
     $ttl = !empty($input['remember']) ? 604800 : 86400;
-    $session = issueAdminToken($expectedEmail, $ttl);
+    $session = issueAdminToken($authenticatedEmail, $authenticatedRole, $ttl);
 
     if ($pdo instanceof PDO) {
-        logAdminActivity($pdo, $expectedEmail, 'login', 'session', null, 'Signed into Verdant Admin Dashboard');
+        logAdminActivity($pdo, $authenticatedEmail, 'login', 'session', null, 'Signed into Verdant Admin Dashboard');
     }
 
     jsonSuccess($session, 'Welcome back to the Verdant studio.');
@@ -317,13 +174,14 @@ if (!$adminClaims) {
     jsonError('Your admin session has expired or is unauthorized. Please sign in again.', 401);
 }
 $adminEmail = (string) $adminClaims['sub'];
+$adminRole = (string) ($adminClaims['role'] ?? 'Studio Director');
 
 if ($action === 'verify') {
     jsonSuccess([
         'authenticated' => true,
         'admin' => [
             'email' => $adminEmail,
-            'role' => $adminClaims['role'] ?? 'Studio Director',
+            'role' => $adminRole,
             'expiresAt' => gmdate('c', (int) $adminClaims['exp']),
         ],
     ], 'Session verified.');
@@ -338,11 +196,31 @@ $categoryLabels = [
 
 try {
     $pdo = getDbConnection();
-    ensureAdminSchema($pdo);
+    ensureVerdantSchema($pdo);
 
     if ($action === 'overview') {
         $plantsRows = $pdo->query('SELECT * FROM plants ORDER BY sort_order ASC, id ASC')->fetchAll();
         $plants = array_map('formatPlant', $plantsRows);
+
+        $catRows = $pdo->query(
+            'SELECT c.*, COUNT(p.id) AS plant_count
+             FROM plant_categories c
+             LEFT JOIN plants p ON p.category = c.slug
+             GROUP BY c.id
+             ORDER BY c.sort_order ASC, c.id ASC'
+        )->fetchAll();
+        $categories = array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'],
+            'slug' => $r['slug'],
+            'label' => $r['label'],
+            'description' => $r['description'],
+            'image' => $r['image'],
+            'visible' => filter_var($r['visible'], FILTER_VALIDATE_BOOLEAN),
+            'metaTitle' => $r['meta_title'] ?? '',
+            'metaDescription' => $r['meta_description'] ?? '',
+            'sortOrder' => (int) $r['sort_order'],
+            'plantCount' => (int) $r['plant_count'],
+        ], $catRows);
 
         $galleryRows = $pdo->query('SELECT * FROM gallery_photos ORDER BY sort_order ASC, id ASC')->fetchAll();
         $gallery = array_map(static fn (array $r): array => [
@@ -354,6 +232,7 @@ try {
             'credit' => $r['credit'],
             'ratio' => $r['ratio'],
             'category' => $r['category'],
+            'visible' => filter_var($r['visible'] ?? true, FILTER_VALIDATE_BOOLEAN),
             'sortOrder' => (int) ($r['sort_order'] ?? 0),
             'createdAt' => $r['created_at'] ?? null,
         ], $galleryRows);
@@ -370,23 +249,68 @@ try {
                 'image' => $r['image'],
                 'alt' => $r['alt'],
                 'points' => is_array($points) ? $points : [],
+                'visible' => filter_var($r['visible'] ?? true, FILTER_VALIDATE_BOOLEAN),
+                'metaTitle' => $r['meta_title'] ?? '',
+                'metaDescription' => $r['meta_description'] ?? '',
                 'sortOrder' => (int) ($r['sort_order'] ?? 0),
                 'createdAt' => $r['created_at'] ?? null,
             ];
         }, $serviceRows);
+
+        $faqRows = $pdo->query('SELECT * FROM faqs ORDER BY sort_order ASC, id ASC')->fetchAll();
+        $faqs = array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'],
+            'question' => $r['question'],
+            'answer' => $r['answer'],
+            'category' => $r['category'],
+            'visible' => filter_var($r['visible'], FILTER_VALIDATE_BOOLEAN),
+            'sortOrder' => (int) $r['sort_order'],
+        ], $faqRows);
+
+        $blogRows = $pdo->query('SELECT * FROM blog_posts ORDER BY published_at DESC, id DESC')->fetchAll();
+        $blogPosts = array_map(static function (array $r): array {
+            $content = is_string($r['content']) ? json_decode($r['content'], true) : $r['content'];
+            return [
+                'id' => (int) $r['id'],
+                'slug' => $r['slug'],
+                'title' => $r['title'],
+                'author' => $r['author'],
+                'category' => $r['category'],
+                'excerpt' => $r['excerpt'],
+                'content' => is_array($content) ? $content : [],
+                'featuredImage' => $r['featured_image'],
+                'alt' => $r['alt'],
+                'published' => filter_var($r['published'], FILTER_VALIDATE_BOOLEAN),
+                'metaTitle' => $r['meta_title'] ?? '',
+                'metaDescription' => $r['meta_description'] ?? '',
+                'publishedAt' => $r['published_at'],
+            ];
+        }, $blogRows);
+
+        $testimonialRows = $pdo->query('SELECT * FROM testimonials ORDER BY created_at DESC, id DESC')->fetchAll();
+        $testimonials = array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'],
+            'authorName' => $r['author_name'],
+            'roleOrContext' => $r['role_or_context'],
+            'quote' => $r['quote'],
+            'plantName' => $r['plant_name'] ?? '',
+            'approved' => filter_var($r['approved'], FILTER_VALIDATE_BOOLEAN),
+            'createdAt' => $r['created_at'],
+        ], $testimonialRows);
 
         $inquiriesRows = $pdo->query(
             'SELECT ci.*, p.name AS plant_name
              FROM contact_inquiries ci
              LEFT JOIN plants p ON p.slug = ci.plant_slug
              ORDER BY ci.created_at DESC, ci.id DESC
-             LIMIT 200'
+             LIMIT 300'
         )->fetchAll();
 
         $inquiries = array_map(static fn (array $r): array => [
             'id' => (int) $r['id'],
             'name' => $r['name'],
             'email' => $r['email'],
+            'phone' => $r['phone'] ?? '',
             'subject' => $r['subject'],
             'message' => $r['message'],
             'plantSlug' => $r['plant_slug'],
@@ -397,7 +321,33 @@ try {
             'createdAt' => $r['created_at'],
         ], $inquiriesRows);
 
-        $logsRows = $pdo->query('SELECT * FROM admin_logs ORDER BY created_at DESC, id DESC LIMIT 40')->fetchAll();
+        $subRows = $pdo->query('SELECT id, email, name, status, created_at FROM newsletter_subscribers ORDER BY created_at DESC, id DESC LIMIT 500')->fetchAll();
+        $subscribers = array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'],
+            'email' => $r['email'],
+            'name' => $r['name'] ?? '',
+            'status' => $r['status'],
+            'createdAt' => $r['created_at'],
+        ], $subRows);
+
+        $settingsRows = $pdo->query('SELECT setting_key, setting_value FROM site_settings ORDER BY setting_key ASC')->fetchAll();
+        $settings = [];
+        foreach ($settingsRows as $sr) {
+            $settings[$sr['setting_key']] = $sr['setting_value'];
+        }
+
+        $adminUserRows = $pdo->query('SELECT id, email, full_name, role, active, last_login_at, created_at FROM admin_users ORDER BY id ASC')->fetchAll();
+        $adminUsers = array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'],
+            'email' => $r['email'],
+            'fullName' => $r['full_name'],
+            'role' => $r['role'],
+            'active' => filter_var($r['active'], FILTER_VALIDATE_BOOLEAN),
+            'lastLoginAt' => $r['last_login_at'],
+            'createdAt' => $r['created_at'],
+        ], $adminUserRows);
+
+        $logsRows = $pdo->query('SELECT * FROM admin_logs ORDER BY created_at DESC, id DESC LIMIT 60')->fetchAll();
         $logs = array_map(static fn (array $r): array => [
             'id' => (int) $r['id'],
             'adminEmail' => $r['admin_email'],
@@ -423,8 +373,28 @@ try {
                 pg_total_relation_size(relid) AS total_bytes
              FROM pg_stat_user_tables
              WHERE schemaname = 'public'
+               AND relname IN (
+                 'plants', 'plant_categories', 'services', 'gallery_photos',
+                 'faqs', 'blog_posts', 'testimonials', 'contact_inquiries',
+                 'newsletter_subscribers', 'site_settings', 'admin_users', 'admin_logs'
+               )
              ORDER BY pg_total_relation_size(relid) DESC"
         )->fetchAll();
+
+        // Real 14-day inquiry trend from DB
+        $trendRows = $pdo->query(
+            "SELECT TO_CHAR(d::date, 'Mon DD') AS day_label,
+                    d::date AS day_date,
+                    COUNT(ci.id) AS count
+             FROM generate_series(CURRENT_DATE - INTERVAL '13 days', CURRENT_DATE, '1 day') AS d
+             LEFT JOIN contact_inquiries ci ON ci.created_at::date = d::date
+             GROUP BY d::date
+             ORDER BY d::date ASC"
+        )->fetchAll();
+        $inquiryDailyTrend = array_map(static fn (array $r): array => [
+            'day' => $r['day_label'],
+            'inquiries' => (int) $r['count'],
+        ], $trendRows);
 
         $plantsByCategory = [];
         $featuredCount = 0;
@@ -462,7 +432,7 @@ try {
         jsonSuccess([
             'admin' => [
                 'email' => $adminEmail,
-                'role' => $adminClaims['role'] ?? 'Studio Director',
+                'role' => $adminRole,
             ],
             'analytics' => [
                 'totalPlants' => count($plants),
@@ -470,13 +440,24 @@ try {
                 'beginnerPlants' => $beginnerCount,
                 'lowLightPlants' => $lowLightCount,
                 'plantsByCategory' => $plantsByCategory,
+                'totalCategories' => count($categories),
                 'totalGallery' => count($gallery),
                 'galleryByCategory' => $galleryByCategory,
                 'totalServices' => count($services),
+                'totalFaqs' => count($faqs),
+                'totalBlogPosts' => count($blogPosts),
+                'publishedBlogPosts' => count(array_filter($blogPosts, static fn (array $b): bool => $b['published'])),
+                'totalTestimonials' => count($testimonials),
+                'pendingTestimonials' => count(array_filter($testimonials, static fn (array $t): bool => !$t['approved'])),
+                'totalSubscribers' => count($subscribers),
+                'activeSubscribers' => count(array_filter($subscribers, static fn (array $s): bool => $s['status'] === 'active')),
                 'totalInquiries' => count($inquiries),
                 'newInquiries' => $inquiriesByStatus['new'] ?? 0,
+                'pendingInquiries' => ($inquiriesByStatus['new'] ?? 0) + ($inquiriesByStatus['in_progress'] ?? 0),
+                'resolvedInquiries' => ($inquiriesByStatus['replied'] ?? 0) + ($inquiriesByStatus['archived'] ?? 0),
                 'recent7DaysInquiries' => $recent7Days,
                 'inquiriesByStatus' => $inquiriesByStatus,
+                'inquiryDailyTrend' => $inquiryDailyTrend,
                 'topEnquiredPlants' => array_slice($plantInquiryCounts, 0, 5, true),
                 'databaseName' => $dbStats['database_name'] ?? 'postgres',
                 'databaseSizePretty' => $dbStats['total_pretty'] ?? '0 B',
@@ -484,13 +465,21 @@ try {
                 'tableSizes' => $tableStats,
             ],
             'plants' => $plants,
+            'categories' => $categories,
             'gallery' => $gallery,
             'services' => $services,
+            'faqs' => $faqs,
+            'blogPosts' => $blogPosts,
+            'testimonials' => $testimonials,
             'inquiries' => $inquiries,
+            'subscribers' => $subscribers,
+            'settings' => $settings,
+            'adminUsers' => $adminUsers,
             'logs' => $logs,
         ], 'Admin overview loaded.');
     }
 
+    // --- PLANT CRUD ---
     if ($action === 'create_plant' || $action === 'update_plant') {
         $d = $input['data'] ?? $input;
         $name = trim((string) ($d['name'] ?? ''));
@@ -501,7 +490,11 @@ try {
         $blurb = trim((string) ($d['blurb'] ?? ''));
         $description = trim((string) ($d['description'] ?? $blurb));
         $category = trim((string) ($d['category'] ?? 'foliage'));
-        $categoryLabel = trim((string) ($d['categoryLabel'] ?? ($categoryLabels[$category] ?? ucfirst($category))));
+
+        $catStmt = $pdo->prepare('SELECT label FROM plant_categories WHERE slug = :slug LIMIT 1');
+        $catStmt->execute([':slug' => $category]);
+        $dbCatLabel = $catStmt->fetchColumn();
+        $categoryLabel = trim((string) ($d['categoryLabel'] ?? ($dbCatLabel ?: ($categoryLabels[$category] ?? ucfirst($category)))));
 
         if ($name === '' || $latin === '' || $slug === '' || $blurb === '') {
             jsonError('Name, latin name, slug, and blurb are required.', 422);
@@ -536,9 +529,12 @@ try {
             ':featured' => filter_var($d['featured'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
             ':beginner_friendly' => filter_var($d['beginnerFriendly'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
             ':low_light' => filter_var($d['lowLight'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
+            ':visible' => filter_var($d['visible'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
             ':size' => trim((string) ($d['size'] ?? 'Medium')),
             ':care_note' => trim((string) ($d['careNote'] ?? 'Water when the top layer of soil feels dry.')),
             ':credit' => trim((string) ($d['credit'] ?? 'Verdant Atelier')),
+            ':meta_title' => trim((string) ($d['metaTitle'] ?? '')) ?: null,
+            ':meta_description' => trim((string) ($d['metaDescription'] ?? '')) ?: null,
             ':sort_order' => (int) ($d['sortOrder'] ?? 0),
         ];
 
@@ -547,12 +543,13 @@ try {
                 'INSERT INTO plants (
                     slug, name, latin, image, alt, blurb, description, long_description,
                     difficulty, light, water, humidity, temperature, category, category_label,
-                    tags, featured, beginner_friendly, low_light, size, care_note, credit, sort_order
+                    tags, featured, beginner_friendly, low_light, visible, size, care_note, credit,
+                    meta_title, meta_description, sort_order
                 ) VALUES (
                     :slug, :name, :latin, :image, :alt, :blurb, :description, :long_description::jsonb,
                     :difficulty, :light, :water, :humidity, :temperature, :category, :category_label,
                     :tags::jsonb, :featured::boolean, :beginner_friendly::boolean, :low_light::boolean,
-                    :size, :care_note, :credit, :sort_order
+                    :visible::boolean, :size, :care_note, :credit, :meta_title, :meta_description, :sort_order
                 ) RETURNING *'
             );
             $stmt->execute($params);
@@ -573,7 +570,8 @@ try {
                     temperature = :temperature, category = :category, category_label = :category_label,
                     tags = :tags::jsonb, featured = :featured::boolean,
                     beginner_friendly = :beginner_friendly::boolean, low_light = :low_light::boolean,
-                    size = :size, care_note = :care_note, credit = :credit, sort_order = :sort_order
+                    visible = :visible::boolean, size = :size, care_note = :care_note, credit = :credit,
+                    meta_title = :meta_title, meta_description = :meta_description, sort_order = :sort_order
                  WHERE id = :id
                  RETURNING *'
             );
@@ -590,47 +588,42 @@ try {
 
     if ($action === 'toggle_plant_featured') {
         $id = (int) ($input['id'] ?? 0);
-        if ($id <= 0) {
-            jsonError('Plant ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Plant ID is required.', 400);
         $stmt = $pdo->prepare('UPDATE plants SET featured = NOT featured WHERE id = :id RETURNING *');
         $stmt->execute([':id' => $id]);
         $row = $stmt->fetch();
-        if (!$row) {
-            jsonError('Plant not found.', 404);
-        }
+        if (!$row) jsonError('Plant not found.', 404);
         $plant = formatPlant($row);
-        logAdminActivity(
-            $pdo,
-            $adminEmail,
-            'toggle_featured',
-            'plants',
-            (string) $id,
-            ($plant['featured'] ? 'Featured' : 'Unfeatured') . " '{$plant['name']}'"
-        );
+        logAdminActivity($pdo, $adminEmail, 'toggle_featured', 'plants', (string) $id, ($plant['featured'] ? 'Featured' : 'Unfeatured') . " '{$plant['name']}'");
         jsonSuccess($plant, "Updated featured status for '{$plant['name']}'.");
+    }
+
+    if ($action === 'toggle_plant_visible') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Plant ID is required.', 400);
+        $stmt = $pdo->prepare('UPDATE plants SET visible = NOT visible WHERE id = :id RETURNING *');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        if (!$row) jsonError('Plant not found.', 404);
+        $plant = formatPlant($row);
+        logAdminActivity($pdo, $adminEmail, 'toggle_visible', 'plants', (string) $id, ($plant['visible'] ? 'Published' : 'Hidden') . " '{$plant['name']}'");
+        jsonSuccess($plant, "Updated visibility for '{$plant['name']}'.");
     }
 
     if ($action === 'delete_plant') {
         $id = (int) ($input['id'] ?? 0);
-        if ($id <= 0) {
-            jsonError('Plant ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Plant ID is required.', 400);
         $stmt = $pdo->prepare('DELETE FROM plants WHERE id = :id RETURNING name');
         $stmt->execute([':id' => $id]);
         $deletedName = $stmt->fetchColumn();
-        if ($deletedName === false) {
-            jsonError('Plant not found.', 404);
-        }
+        if ($deletedName === false) jsonError('Plant not found.', 404);
         logAdminActivity($pdo, $adminEmail, 'delete_plant', 'plants', (string) $id, "Deleted plant '$deletedName'");
         jsonSuccess(null, "Deleted '$deletedName'.");
     }
 
     if ($action === 'bulk_delete_plants') {
         $ids = array_values(array_filter(array_map('intval', (array) ($input['ids'] ?? [])), static fn (int $v): bool => $v > 0));
-        if (empty($ids)) {
-            jsonError('Select at least one plant to delete.', 400);
-        }
+        if (empty($ids)) jsonError('Select at least one plant to delete.', 400);
         $placeholders = implode(', ', array_fill(0, count($ids), '?'));
         $stmt = $pdo->prepare("DELETE FROM plants WHERE id IN ($placeholders)");
         $stmt->execute($ids);
@@ -639,6 +632,103 @@ try {
         jsonSuccess(null, "Removed $count plant(s) from the collection.");
     }
 
+    // --- CATEGORY CRUD ---
+    if ($action === 'create_category' || $action === 'update_category') {
+        $d = $input['data'] ?? $input;
+        $label = trim((string) ($d['label'] ?? ''));
+        $slug = slugify((string) ($d['slug'] ?? $label));
+        $description = trim((string) ($d['description'] ?? ''));
+        $image = trim((string) ($d['image'] ?? '/images/gallery-vines.webp'));
+        $visible = filter_var($d['visible'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+        $metaTitle = trim((string) ($d['metaTitle'] ?? '')) ?: null;
+        $metaDesc = trim((string) ($d['metaDescription'] ?? '')) ?: null;
+        $sortOrder = (int) ($d['sortOrder'] ?? 0);
+
+        if ($label === '' || $slug === '') {
+            jsonError('Category label and slug are required.', 422);
+        }
+
+        if ($action === 'create_category') {
+            $stmt = $pdo->prepare(
+                'INSERT INTO plant_categories (slug, label, description, image, visible, meta_title, meta_description, sort_order)
+                 VALUES (:slug, :label, :description, :image, :visible::boolean, :meta_title, :meta_description, :sort_order)
+                 RETURNING *'
+            );
+            $stmt->execute([
+                ':slug' => $slug,
+                ':label' => $label,
+                ':description' => $description,
+                ':image' => $image,
+                ':visible' => $visible,
+                ':meta_title' => $metaTitle,
+                ':meta_description' => $metaDesc,
+                ':sort_order' => $sortOrder,
+            ]);
+            $row = $stmt->fetch();
+            logAdminActivity($pdo, $adminEmail, 'create_category', 'plant_categories', (string) $row['id'], "Created category '$label'");
+            jsonSuccess($row, "Added category '$label'.", [], 201);
+        } else {
+            $id = (int) ($d['id'] ?? $input['id'] ?? 0);
+            if ($id <= 0) jsonError('Category ID is required.', 400);
+
+            $prevStmt = $pdo->prepare('SELECT slug FROM plant_categories WHERE id = :id LIMIT 1');
+            $prevStmt->execute([':id' => $id]);
+            $oldSlug = $prevStmt->fetchColumn();
+            if ($oldSlug === false) jsonError('Category not found.', 404);
+
+            $pdo->beginTransaction();
+            $stmt = $pdo->prepare(
+                'UPDATE plant_categories
+                 SET slug = :slug, label = :label, description = :description, image = :image,
+                     visible = :visible::boolean, meta_title = :meta_title, meta_description = :meta_description,
+                     sort_order = :sort_order
+                 WHERE id = :id RETURNING *'
+            );
+            $stmt->execute([
+                ':slug' => $slug,
+                ':label' => $label,
+                ':description' => $description,
+                ':image' => $image,
+                ':visible' => $visible,
+                ':meta_title' => $metaTitle,
+                ':meta_description' => $metaDesc,
+                ':sort_order' => $sortOrder,
+                ':id' => $id,
+            ]);
+            $row = $stmt->fetch();
+
+            // Cascade category slug/label updates to linked plants to protect referential integrity
+            $updPlants = $pdo->prepare('UPDATE plants SET category = :new_slug, category_label = :new_label WHERE category = :old_slug');
+            $updPlants->execute([':new_slug' => $slug, ':new_label' => $label, ':old_slug' => $oldSlug]);
+            $pdo->commit();
+
+            logAdminActivity($pdo, $adminEmail, 'update_category', 'plant_categories', (string) $id, "Updated category '$label'");
+            jsonSuccess($row, "Updated category '$label'.");
+        }
+    }
+
+    if ($action === 'delete_category') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Category ID is required.', 400);
+        $catStmt = $pdo->prepare('SELECT slug, label FROM plant_categories WHERE id = :id LIMIT 1');
+        $catStmt->execute([':id' => $id]);
+        $cat = $catStmt->fetch();
+        if (!$cat) jsonError('Category not found.', 404);
+
+        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM plants WHERE category = :slug');
+        $countStmt->execute([':slug' => $cat['slug']]);
+        $linkedCount = (int) $countStmt->fetchColumn();
+        if ($linkedCount > 0) {
+            jsonError("Cannot delete '{$cat['label']}' because $linkedCount plant(s) belong to it. Reassign those plants first.", 409);
+        }
+
+        $del = $pdo->prepare('DELETE FROM plant_categories WHERE id = :id');
+        $del->execute([':id' => $id]);
+        logAdminActivity($pdo, $adminEmail, 'delete_category', 'plant_categories', (string) $id, "Deleted category '{$cat['label']}'");
+        jsonSuccess(null, "Deleted category '{$cat['label']}'.");
+    }
+
+    // --- GALLERY CRUD ---
     if ($action === 'create_gallery' || $action === 'update_gallery') {
         $d = $input['data'] ?? $input;
         $src = trim((string) ($d['src'] ?? ''));
@@ -648,14 +738,11 @@ try {
         $credit = trim((string) ($d['credit'] ?? 'Verdant Atelier'));
         $ratio = trim((string) ($d['ratio'] ?? 'landscape'));
         $category = trim((string) ($d['category'] ?? 'interiors'));
+        $visible = filter_var($d['visible'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
         $sortOrder = (int) ($d['sortOrder'] ?? 0);
 
-        if ($src === '' || $caption === '') {
-            jsonError('Image path and caption are required.', 422);
-        }
-        if (!in_array($ratio, ['landscape', 'portrait', 'square'], true)) {
-            jsonError('Ratio must be landscape, portrait, or square.', 422);
-        }
+        if ($src === '' || $caption === '') jsonError('Image path and caption are required.', 422);
+        if (!in_array($ratio, ['landscape', 'portrait', 'square'], true)) jsonError('Ratio must be landscape, portrait, or square.', 422);
 
         $params = [
             ':src' => $src,
@@ -665,13 +752,14 @@ try {
             ':credit' => $credit,
             ':ratio' => $ratio,
             ':category' => $category,
+            ':visible' => $visible,
             ':sort_order' => $sortOrder,
         ];
 
         if ($action === 'create_gallery') {
             $stmt = $pdo->prepare(
-                'INSERT INTO gallery_photos (src, alt, caption, location, credit, ratio, category, sort_order)
-                 VALUES (:src, :alt, :caption, :location, :credit, :ratio, :category, :sort_order)
+                'INSERT INTO gallery_photos (src, alt, caption, location, credit, ratio, category, visible, sort_order)
+                 VALUES (:src, :alt, :caption, :location, :credit, :ratio, :category, :visible::boolean, :sort_order)
                  RETURNING *'
             );
             $stmt->execute($params);
@@ -680,22 +768,18 @@ try {
             jsonSuccess($row, "Added '$caption' to the gallery.", [], 201);
         } else {
             $id = (int) ($d['id'] ?? $input['id'] ?? 0);
-            if ($id <= 0) {
-                jsonError('Gallery photo ID is required.', 400);
-            }
+            if ($id <= 0) jsonError('Gallery photo ID is required.', 400);
             $params[':id'] = $id;
             $stmt = $pdo->prepare(
                 'UPDATE gallery_photos
                  SET src = :src, alt = :alt, caption = :caption, location = :location,
-                     credit = :credit, ratio = :ratio, category = :category, sort_order = :sort_order
+                     credit = :credit, ratio = :ratio, category = :category, visible = :visible::boolean, sort_order = :sort_order
                  WHERE id = :id
                  RETURNING *'
             );
             $stmt->execute($params);
             $row = $stmt->fetch();
-            if (!$row) {
-                jsonError('Gallery photograph not found.', 404);
-            }
+            if (!$row) jsonError('Gallery photograph not found.', 404);
             logAdminActivity($pdo, $adminEmail, 'update_gallery', 'gallery_photos', (string) $id, "Updated frame '$caption'");
             jsonSuccess($row, "Updated '$caption'.");
         }
@@ -703,19 +787,16 @@ try {
 
     if ($action === 'delete_gallery') {
         $id = (int) ($input['id'] ?? 0);
-        if ($id <= 0) {
-            jsonError('Gallery photo ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Gallery photo ID is required.', 400);
         $stmt = $pdo->prepare('DELETE FROM gallery_photos WHERE id = :id RETURNING caption');
         $stmt->execute([':id' => $id]);
         $caption = $stmt->fetchColumn();
-        if ($caption === false) {
-            jsonError('Gallery photograph not found.', 404);
-        }
+        if ($caption === false) jsonError('Gallery photograph not found.', 404);
         logAdminActivity($pdo, $adminEmail, 'delete_gallery', 'gallery_photos', (string) $id, "Deleted frame '$caption'");
         jsonSuccess(null, "Deleted '$caption'.");
     }
 
+    // --- SERVICES CRUD ---
     if ($action === 'create_service' || $action === 'update_service') {
         $d = $input['data'] ?? $input;
         $number = trim((string) ($d['number'] ?? ''));
@@ -724,6 +805,9 @@ try {
         $description = trim((string) ($d['description'] ?? ''));
         $image = trim((string) ($d['image'] ?? '/images/service-consult.webp'));
         $alt = trim((string) ($d['alt'] ?? $title));
+        $visible = filter_var($d['visible'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+        $metaTitle = trim((string) ($d['metaTitle'] ?? '')) ?: null;
+        $metaDesc = trim((string) ($d['metaDescription'] ?? '')) ?: null;
         $sortOrder = (int) ($d['sortOrder'] ?? 0);
         $points = $d['points'] ?? [];
         if (is_string($points)) {
@@ -742,13 +826,16 @@ try {
             ':image' => $image,
             ':alt' => $alt,
             ':points' => json_encode(array_values($points), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            ':visible' => $visible,
+            ':meta_title' => $metaTitle,
+            ':meta_description' => $metaDesc,
             ':sort_order' => $sortOrder,
         ];
 
         if ($action === 'create_service') {
             $stmt = $pdo->prepare(
-                'INSERT INTO services (number, title, strapline, description, image, alt, points, sort_order)
-                 VALUES (:number, :title, :strapline, :description, :image, :alt, :points::jsonb, :sort_order)
+                'INSERT INTO services (number, title, strapline, description, image, alt, points, visible, meta_title, meta_description, sort_order)
+                 VALUES (:number, :title, :strapline, :description, :image, :alt, :points::jsonb, :visible::boolean, :meta_title, :meta_description, :sort_order)
                  RETURNING *'
             );
             $stmt->execute($params);
@@ -757,22 +844,19 @@ try {
             jsonSuccess($row, "Added service '$title'.", [], 201);
         } else {
             $id = (int) ($d['id'] ?? $input['id'] ?? 0);
-            if ($id <= 0) {
-                jsonError('Service ID is required.', 400);
-            }
+            if ($id <= 0) jsonError('Service ID is required.', 400);
             $params[':id'] = $id;
             $stmt = $pdo->prepare(
                 'UPDATE services
                  SET number = :number, title = :title, strapline = :strapline, description = :description,
-                     image = :image, alt = :alt, points = :points::jsonb, sort_order = :sort_order
+                     image = :image, alt = :alt, points = :points::jsonb, visible = :visible::boolean,
+                     meta_title = :meta_title, meta_description = :meta_description, sort_order = :sort_order
                  WHERE id = :id
                  RETURNING *'
             );
             $stmt->execute($params);
             $row = $stmt->fetch();
-            if (!$row) {
-                jsonError('Service not found.', 404);
-            }
+            if (!$row) jsonError('Service not found.', 404);
             logAdminActivity($pdo, $adminEmail, 'update_service', 'services', (string) $id, "Updated service '$title'");
             jsonSuccess($row, "Updated service '$title'.");
         }
@@ -780,27 +864,186 @@ try {
 
     if ($action === 'delete_service') {
         $id = (int) ($input['id'] ?? 0);
-        if ($id <= 0) {
-            jsonError('Service ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Service ID is required.', 400);
         $stmt = $pdo->prepare('DELETE FROM services WHERE id = :id RETURNING title');
         $stmt->execute([':id' => $id]);
         $title = $stmt->fetchColumn();
-        if ($title === false) {
-            jsonError('Service not found.', 404);
-        }
+        if ($title === false) jsonError('Service not found.', 404);
         logAdminActivity($pdo, $adminEmail, 'delete_service', 'services', (string) $id, "Deleted service '$title'");
         jsonSuccess(null, "Deleted service '$title'.");
     }
 
+    // --- FAQ CRUD ---
+    if ($action === 'create_faq' || $action === 'update_faq') {
+        $d = $input['data'] ?? $input;
+        $question = trim((string) ($d['question'] ?? ''));
+        $answer = trim((string) ($d['answer'] ?? ''));
+        $category = trim((string) ($d['category'] ?? 'care'));
+        $visible = filter_var($d['visible'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+        $sortOrder = (int) ($d['sortOrder'] ?? 0);
+
+        if ($question === '' || $answer === '') jsonError('Question and answer are required.', 422);
+
+        if ($action === 'create_faq') {
+            $stmt = $pdo->prepare(
+                'INSERT INTO faqs (question, answer, category, visible, sort_order)
+                 VALUES (:q, :a, :cat, :visible::boolean, :sort_order) RETURNING *'
+            );
+            $stmt->execute([':q' => $question, ':a' => $answer, ':cat' => $category, ':visible' => $visible, ':sort_order' => $sortOrder]);
+            $row = $stmt->fetch();
+            logAdminActivity($pdo, $adminEmail, 'create_faq', 'faqs', (string) $row['id'], "Added FAQ '$question'");
+            jsonSuccess($row, 'FAQ created.', [], 201);
+        } else {
+            $id = (int) ($d['id'] ?? $input['id'] ?? 0);
+            if ($id <= 0) jsonError('FAQ ID is required.', 400);
+            $stmt = $pdo->prepare(
+                'UPDATE faqs SET question = :q, answer = :a, category = :cat, visible = :visible::boolean, sort_order = :sort_order
+                 WHERE id = :id RETURNING *'
+            );
+            $stmt->execute([':q' => $question, ':a' => $answer, ':cat' => $category, ':visible' => $visible, ':sort_order' => $sortOrder, ':id' => $id]);
+            $row = $stmt->fetch();
+            if (!$row) jsonError('FAQ not found.', 404);
+            logAdminActivity($pdo, $adminEmail, 'update_faq', 'faqs', (string) $id, "Updated FAQ #$id");
+            jsonSuccess($row, 'FAQ updated.');
+        }
+    }
+
+    if ($action === 'delete_faq') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('FAQ ID is required.', 400);
+        $stmt = $pdo->prepare('DELETE FROM faqs WHERE id = :id RETURNING question');
+        $stmt->execute([':id' => $id]);
+        if ($stmt->fetchColumn() === false) jsonError('FAQ not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'delete_faq', 'faqs', (string) $id, "Deleted FAQ #$id");
+        jsonSuccess(null, 'FAQ deleted.');
+    }
+
+    // --- BLOG CRUD ---
+    if ($action === 'create_blog' || $action === 'update_blog') {
+        $d = $input['data'] ?? $input;
+        $title = trim((string) ($d['title'] ?? ''));
+        $slug = slugify((string) ($d['slug'] ?? $title));
+        $author = trim((string) ($d['author'] ?? 'Verdant Studio')) ?: 'Verdant Studio';
+        $category = trim((string) ($d['category'] ?? 'Plant Care'));
+        $excerpt = trim((string) ($d['excerpt'] ?? ''));
+        $featuredImage = trim((string) ($d['featuredImage'] ?? '/images/gallery-greenhouse.webp'));
+        $alt = trim((string) ($d['alt'] ?? $title));
+        $published = filter_var($d['published'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+        $metaTitle = trim((string) ($d['metaTitle'] ?? '')) ?: null;
+        $metaDesc = trim((string) ($d['metaDescription'] ?? '')) ?: null;
+        $content = $d['content'] ?? [];
+        if (is_string($content)) {
+            $content = array_values(array_filter(array_map('trim', preg_split('/\R{2,}|\R/', $content) ?: [])));
+        }
+
+        if ($title === '' || $slug === '' || $excerpt === '') jsonError('Title, slug, and excerpt are required.', 422);
+
+        $params = [
+            ':slug' => $slug,
+            ':title' => $title,
+            ':author' => $author,
+            ':category' => $category,
+            ':excerpt' => $excerpt,
+            ':content' => json_encode(array_values($content), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            ':featured_image' => $featuredImage,
+            ':alt' => $alt,
+            ':published' => $published,
+            ':meta_title' => $metaTitle,
+            ':meta_description' => $metaDesc,
+        ];
+
+        if ($action === 'create_blog') {
+            $stmt = $pdo->prepare(
+                'INSERT INTO blog_posts (slug, title, author, category, excerpt, content, featured_image, alt, published, meta_title, meta_description)
+                 VALUES (:slug, :title, :author, :category, :excerpt, :content::jsonb, :featured_image, :alt, :published::boolean, :meta_title, :meta_description)
+                 RETURNING *'
+            );
+            $stmt->execute($params);
+            $row = $stmt->fetch();
+            logAdminActivity($pdo, $adminEmail, 'create_blog', 'blog_posts', (string) $row['id'], "Published journal post '$title'");
+            jsonSuccess($row, "Added article '$title'.", [], 201);
+        } else {
+            $id = (int) ($d['id'] ?? $input['id'] ?? 0);
+            if ($id <= 0) jsonError('Article ID is required.', 400);
+            $params[':id'] = $id;
+            $stmt = $pdo->prepare(
+                'UPDATE blog_posts
+                 SET slug = :slug, title = :title, author = :author, category = :category, excerpt = :excerpt,
+                     content = :content::jsonb, featured_image = :featured_image, alt = :alt,
+                     published = :published::boolean, meta_title = :meta_title, meta_description = :meta_description
+                 WHERE id = :id RETURNING *'
+            );
+            $stmt->execute($params);
+            $row = $stmt->fetch();
+            if (!$row) jsonError('Article not found.', 404);
+            logAdminActivity($pdo, $adminEmail, 'update_blog', 'blog_posts', (string) $id, "Updated journal post '$title'");
+            jsonSuccess($row, "Updated article '$title'.");
+        }
+    }
+
+    if ($action === 'delete_blog') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Article ID is required.', 400);
+        $stmt = $pdo->prepare('DELETE FROM blog_posts WHERE id = :id RETURNING title');
+        $stmt->execute([':id' => $id]);
+        $title = $stmt->fetchColumn();
+        if ($title === false) jsonError('Article not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'delete_blog', 'blog_posts', (string) $id, "Deleted journal post '$title'");
+        jsonSuccess(null, "Deleted article '$title'.");
+    }
+
+    // --- TESTIMONIALS CRUD ---
+    if ($action === 'create_testimonial' || $action === 'update_testimonial') {
+        $d = $input['data'] ?? $input;
+        $authorName = trim((string) ($d['authorName'] ?? ''));
+        $roleOrContext = trim((string) ($d['roleOrContext'] ?? 'Studio Visitor')) ?: 'Studio Visitor';
+        $quote = trim((string) ($d['quote'] ?? ''));
+        $plantName = trim((string) ($d['plantName'] ?? '')) ?: null;
+        $approved = filter_var($d['approved'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
+
+        if ($authorName === '' || $quote === '') jsonError('Author name and quote are required.', 422);
+
+        if ($action === 'create_testimonial') {
+            $stmt = $pdo->prepare(
+                'INSERT INTO testimonials (author_name, role_or_context, quote, plant_name, approved)
+                 VALUES (:author, :role, :quote, :plant, :approved::boolean) RETURNING *'
+            );
+            $stmt->execute([':author' => $authorName, ':role' => $roleOrContext, ':quote' => $quote, ':plant' => $plantName, ':approved' => $approved]);
+            $row = $stmt->fetch();
+            logAdminActivity($pdo, $adminEmail, 'create_testimonial', 'testimonials', (string) $row['id'], "Added testimonial from '$authorName'");
+            jsonSuccess($row, 'Testimonial saved.', [], 201);
+        } else {
+            $id = (int) ($d['id'] ?? $input['id'] ?? 0);
+            if ($id <= 0) jsonError('Testimonial ID is required.', 400);
+            $stmt = $pdo->prepare(
+                'UPDATE testimonials SET author_name = :author, role_or_context = :role, quote = :quote, plant_name = :plant, approved = :approved::boolean
+                 WHERE id = :id RETURNING *'
+            );
+            $stmt->execute([':author' => $authorName, ':role' => $roleOrContext, ':quote' => $quote, ':plant' => $plantName, ':approved' => $approved, ':id' => $id]);
+            $row = $stmt->fetch();
+            if (!$row) jsonError('Testimonial not found.', 404);
+            logAdminActivity($pdo, $adminEmail, 'update_testimonial', 'testimonials', (string) $id, "Updated testimonial #$id");
+            jsonSuccess($row, 'Testimonial updated.');
+        }
+    }
+
+    if ($action === 'delete_testimonial') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Testimonial ID is required.', 400);
+        $stmt = $pdo->prepare('DELETE FROM testimonials WHERE id = :id RETURNING author_name');
+        $stmt->execute([':id' => $id]);
+        if ($stmt->fetchColumn() === false) jsonError('Testimonial not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'delete_testimonial', 'testimonials', (string) $id, "Deleted testimonial #$id");
+        jsonSuccess(null, 'Testimonial deleted.');
+    }
+
+    // --- INQUIRY MANAGEMENT ---
     if ($action === 'update_inquiry') {
         $id = (int) ($input['id'] ?? 0);
         $status = trim((string) ($input['status'] ?? 'new'));
         $adminNotes = (string) ($input['adminNotes'] ?? '');
 
-        if ($id <= 0) {
-            jsonError('Enquiry ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Enquiry ID is required.', 400);
         if (!in_array($status, ['new', 'in_progress', 'replied', 'archived'], true)) {
             jsonError('Invalid enquiry status.', 422);
         }
@@ -817,30 +1060,119 @@ try {
             ':id' => $id,
         ]);
         $row = $stmt->fetch();
-        if (!$row) {
-            jsonError('Enquiry not found.', 404);
-        }
+        if (!$row) jsonError('Enquiry not found.', 404);
         logAdminActivity($pdo, $adminEmail, 'update_inquiry', 'contact_inquiries', (string) $id, "Marked enquiry #$id as '$status'");
         jsonSuccess($row, "Updated enquiry #$id ($status).");
     }
 
     if ($action === 'delete_inquiry') {
         $id = (int) ($input['id'] ?? 0);
-        if ($id <= 0) {
-            jsonError('Enquiry ID is required.', 400);
-        }
+        if ($id <= 0) jsonError('Enquiry ID is required.', 400);
         $stmt = $pdo->prepare('DELETE FROM contact_inquiries WHERE id = :id RETURNING subject');
         $stmt->execute([':id' => $id]);
         $subject = $stmt->fetchColumn();
-        if ($subject === false) {
-            jsonError('Enquiry not found.', 404);
-        }
+        if ($subject === false) jsonError('Enquiry not found.', 404);
         logAdminActivity($pdo, $adminEmail, 'delete_inquiry', 'contact_inquiries', (string) $id, "Deleted enquiry '$subject'");
         jsonSuccess(null, "Deleted enquiry #$id.");
     }
 
+    // --- NEWSLETTER SUBSCRIBERS ---
+    if ($action === 'update_subscriber') {
+        $id = (int) ($input['id'] ?? 0);
+        $status = trim((string) ($input['status'] ?? 'active'));
+        if ($id <= 0 || !in_array($status, ['active', 'unsubscribed'], true)) {
+            jsonError('Valid subscriber ID and status are required.', 422);
+        }
+        $stmt = $pdo->prepare('UPDATE newsletter_subscribers SET status = :status WHERE id = :id RETURNING id, email, status');
+        $stmt->execute([':status' => $status, ':id' => $id]);
+        $row = $stmt->fetch();
+        if (!$row) jsonError('Subscriber not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'update_subscriber', 'newsletter_subscribers', (string) $id, "Set subscriber status to '$status'");
+        jsonSuccess($row, 'Subscriber updated.');
+    }
+
+    if ($action === 'delete_subscriber') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Subscriber ID is required.', 400);
+        $stmt = $pdo->prepare('DELETE FROM newsletter_subscribers WHERE id = :id RETURNING email');
+        $stmt->execute([':id' => $id]);
+        if ($stmt->fetchColumn() === false) jsonError('Subscriber not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'delete_subscriber', 'newsletter_subscribers', (string) $id, "Removed subscriber #$id");
+        jsonSuccess(null, 'Subscriber removed.');
+    }
+
+    // --- HOMEPAGE CONTENT & WEBSITE SETTINGS ---
+    if ($action === 'update_settings') {
+        $settingsInput = $input['settings'] ?? $input['data'] ?? [];
+        if (!is_array($settingsInput) || empty($settingsInput)) {
+            jsonError('Settings object is required.', 422);
+        }
+        $stmt = $pdo->prepare(
+            'INSERT INTO site_settings (setting_key, setting_value, updated_at)
+             VALUES (:key, :val, NOW())
+             ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()'
+        );
+        foreach ($settingsInput as $k => $v) {
+            if (!is_string($k) || !preg_match('/^[a-z0-9_]{2,80}$/', $k)) continue;
+            $stmt->execute([':key' => $k, ':val' => trim((string) $v)]);
+        }
+        logAdminActivity($pdo, $adminEmail, 'update_settings', 'site_settings', null, 'Updated homepage content & website settings');
+        jsonSuccess(null, 'Studio settings saved.');
+    }
+
+    // --- ADMIN PROFILE & USERS ---
+    if ($action === 'create_admin_user') {
+        $d = $input['data'] ?? $input;
+        $email = strtolower(trim((string) ($d['email'] ?? '')));
+        $fullName = trim((string) ($d['fullName'] ?? 'Studio Editor')) ?: 'Studio Editor';
+        $role = trim((string) ($d['role'] ?? 'Studio Editor')) ?: 'Studio Editor';
+        $password = (string) ($d['password'] ?? '');
+
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonError('Valid email address is required.', 422);
+        if (strlen($password) < 8) jsonError('Password must be at least 8 characters.', 422);
+
+        $hash = password_hash($password, PASSWORD_DEFAULT);
+        $stmt = $pdo->prepare(
+            'INSERT INTO admin_users (email, full_name, role, password_hash, active)
+             VALUES (:email, :full_name, :role, :hash, TRUE)
+             RETURNING id, email, full_name, role, active, created_at'
+        );
+        $stmt->execute([':email' => $email, ':full_name' => $fullName, ':role' => $role, ':hash' => $hash]);
+        $row = $stmt->fetch();
+        logAdminActivity($pdo, $adminEmail, 'create_admin_user', 'admin_users', (string) $row['id'], "Added admin user '$email'");
+        jsonSuccess($row, "Created admin account for $email.", [], 201);
+    }
+
+    if ($action === 'toggle_admin_user') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) jsonError('Admin user ID is required.', 400);
+        $stmt = $pdo->prepare('UPDATE admin_users SET active = NOT active WHERE id = :id RETURNING id, email, active');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        if (!$row) jsonError('Admin user not found.', 404);
+        logAdminActivity($pdo, $adminEmail, 'toggle_admin_user', 'admin_users', (string) $id, "Toggled admin account '{$row['email']}'");
+        jsonSuccess($row, 'Admin account updated.');
+    }
+
+    if ($action === 'change_password') {
+        $newPassword = (string) ($input['newPassword'] ?? '');
+        if (strlen($newPassword) < 8) jsonError('New password must be at least 8 characters.', 422);
+        $hash = password_hash($newPassword, PASSWORD_DEFAULT);
+        $stmt = $pdo->prepare(
+            'INSERT INTO admin_users (email, full_name, role, password_hash, active)
+             VALUES (:email, :name, :role, :hash, TRUE)
+             ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash'
+        );
+        $stmt->execute([':email' => $adminEmail, ':name' => $adminRole, ':role' => $adminRole, ':hash' => $hash]);
+        logAdminActivity($pdo, $adminEmail, 'change_password', 'admin_users', $adminEmail, 'Updated studio password hash');
+        jsonSuccess(null, 'Password updated in studio admin registry.');
+    }
+
     jsonError("Unknown admin action '$action'.", 400);
 } catch (PDOException $e) {
+    if ($pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
     if ($e->getCode() === '23505') {
         jsonError('A record with that unique identifier already exists.', 409);
     }

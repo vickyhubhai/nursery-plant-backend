@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/schema_bootstrap.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     jsonError('Method not allowed. Use GET.', 405);
@@ -46,22 +47,36 @@ function formatPlantRow(array $row): array
         'size' => $row['size'],
         'careNote' => $row['care_note'],
         'credit' => $row['credit'],
+        'metaTitle' => $row['meta_title'] ?? null,
+        'metaDescription' => $row['meta_description'] ?? null,
     ];
 }
 
-$categories = [
-    ['id' => 'all', 'label' => 'All plants', 'description' => 'The complete atelier collection'],
-    ['id' => 'tropical', 'label' => 'Tropical', 'description' => 'Generous leaves for bright, humid spots'],
-    ['id' => 'foliage', 'label' => 'Foliage', 'description' => 'Structure and texture, all year round'],
-    ['id' => 'flowering', 'label' => 'Flowering', 'description' => 'Quiet blooms among deep green'],
-    ['id' => 'succulent', 'label' => 'Succulents', 'description' => 'Sculptural forms for a sunny sill'],
-];
-
-$allowedCategories = ['all', 'tropical', 'foliage', 'flowering', 'succulent'];
-$allowedSorts = ['curated', 'az', 'easy', 'light'];
-
 try {
     $pdo = getDbConnection();
+    ensureVerdantSchema($pdo);
+
+    $catRows = $pdo->query(
+        'SELECT slug, label, description, image
+         FROM plant_categories
+         WHERE visible = TRUE
+         ORDER BY sort_order ASC, id ASC'
+    )->fetchAll();
+
+    $categories = [
+        ['id' => 'all', 'label' => 'All plants', 'description' => 'The complete atelier collection'],
+    ];
+    $allowedCategories = ['all'];
+    foreach ($catRows as $catRow) {
+        $categories[] = [
+            'id' => $catRow['slug'],
+            'label' => $catRow['label'],
+            'description' => $catRow['description'],
+            'image' => $catRow['image'],
+        ];
+        $allowedCategories[] = $catRow['slug'];
+    }
+    $allowedSorts = ['curated', 'az', 'easy', 'light'];
 
     // Single plant lookup by slug
     $slug = trim((string) ($_GET['slug'] ?? $_GET['id'] ?? ''));
@@ -73,9 +88,10 @@ try {
         $stmt = $pdo->prepare(
             'SELECT id, slug, name, latin, image, alt, blurb, description, long_description,
                     difficulty, light, water, humidity, temperature, category, category_label,
-                    tags, featured, beginner_friendly, low_light, size, care_note, credit
+                    tags, featured, beginner_friendly, low_light, size, care_note, credit,
+                    meta_title, meta_description
              FROM plants
-             WHERE slug = :slug
+             WHERE slug = :slug AND visible = TRUE
              LIMIT 1'
         );
         $stmt->execute([':slug' => $slug]);
@@ -95,7 +111,10 @@ try {
     $featuredParam = $_GET['featured'] ?? null;
 
     if ($category !== '' && !in_array($category, $allowedCategories, true)) {
-        jsonError('Invalid category filter.', 400);
+        // Still allow matching plants even if a category slug isn't in plant_categories
+        if (!preg_match('/^[a-z0-9-]+$/i', $category)) {
+            jsonError('Invalid category filter.', 400);
+        }
     }
     if ($sort !== '' && !in_array($sort, $allowedSorts, true)) {
         jsonError('Invalid sort option.', 400);
@@ -118,7 +137,7 @@ try {
         $page = $rawPage;
     }
 
-    $conditions = [];
+    $conditions = ['visible = TRUE'];
     $params = [];
 
     if ($category !== '' && $category !== 'all') {
@@ -164,7 +183,8 @@ try {
 
     $sql = 'SELECT id, slug, name, latin, image, alt, blurb, description, long_description,
                    difficulty, light, water, humidity, temperature, category, category_label,
-                   tags, featured, beginner_friendly, low_light, size, care_note, credit
+                   tags, featured, beginner_friendly, low_light, size, care_note, credit,
+                   meta_title, meta_description
             FROM plants' . $whereSql . ' ORDER BY ' . $orderBy;
 
     if ($limit !== null) {

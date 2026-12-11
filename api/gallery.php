@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../config/cors.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/schema_bootstrap.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     jsonError('Method not allowed. Use GET.', 405);
@@ -21,6 +22,7 @@ $allowedCategories = ['all', 'glasshouse', 'interiors', 'details', 'nursery'];
 
 try {
     $pdo = getDbConnection();
+    ensureVerdantSchema($pdo);
 
     $category = trim((string) ($_GET['category'] ?? 'all'));
     if ($category !== '' && !in_array($category, $allowedCategories, true)) {
@@ -36,7 +38,7 @@ try {
         $limit = $rawLimit;
     }
 
-    $conditions = [];
+    $conditions = ['visible = TRUE'];
     $params = [];
 
     if ($category !== '' && $category !== 'all') {
