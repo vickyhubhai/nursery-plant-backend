@@ -135,10 +135,10 @@ function ensureVerdantSchema(PDO $pdo): void
              ON CONFLICT (slug) DO NOTHING'
         );
         $defaultCats = [
-            ['tropical', 'Tropical', 'Generous leaves for bright, humid spots', '/images/monstera.webp', 1],
-            ['foliage', 'Foliage', 'Structure and texture, all year round', '/images/snake-plant.webp', 2],
-            ['flowering', 'Flowering', 'Quiet blooms among deep green', '/images/peace-lily.webp', 3],
-            ['succulent', 'Succulents', 'Sculptural forms for a sunny sill', '/images/aloe-vera.webp', 4],
+            ['tropical', 'Tropical', 'Generous leaves for bright, humid spots', '/images/cat-tropical.webp', 1],
+            ['foliage', 'Foliage', 'Structure and texture, all year round', '/images/cat-foliage.webp', 2],
+            ['flowering', 'Flowering', 'Quiet blooms among deep green', '/images/cat-flowering.webp', 3],
+            ['succulent', 'Succulents', 'Sculptural forms for a sunny sill', '/images/cat-succulent.webp', 4],
         ];
         foreach ($defaultCats as [$slug, $label, $desc, $img, $order]) {
             $catStmt->execute([
@@ -201,8 +201,8 @@ function ensureVerdantSchema(PDO $pdo): void
                     'Stand where you plan to place your pot and look toward the window. If you can comfortably read a book there without switching on a lamp for most of the day, and harsh afternoon beams do not scorch the wall, you have bright indirect light.',
                     'Notice how light shifts across seasons. A south-facing sill in winter can be gentle enough for foliage plants, whereas the same spot in May may call for stepping the pot a metre or two back into the room.',
                 ],
-                '/images/hero-interior.webp',
-                'Sunlight filtering across indoor tropical foliage in a calm living room',
+                '/images/cat-foliage.webp',
+                'Architectural indoor foliage plants bathed in bright indirect window light',
                 'Understanding Bright, Indirect Light — Verdant Botanical Journal',
                 'How to evaluate window light in your home and place indoor plants where they genuinely thrive.',
             ],
@@ -217,8 +217,8 @@ function ensureVerdantSchema(PDO $pdo): void
                     'A Snake Plant teaches patience with water, thriving in lower light and dry spells. A Golden Pothos shows you when it is thirsty through a subtle softening of its leaves. A ZZ Plant rewards consistency without demanding weekly attention.',
                     'When you live with three dependable plants for a season, you quickly begin to read soil moisture, dry air, and changing daylight instinctively.',
                 ],
-                '/images/snake-plant.webp',
-                'Architectural snake plant leaves in warm interior daylight',
+                '/images/collection-beginner.webp',
+                'Three beginner-friendly potted houseplants arranged in terracotta pots',
                 'Choosing Your First Three Houseplants — Verdant Botanical Journal',
                 'Start your indoor garden with resilient beginner houseplants matched to real light and routines.',
             ],
@@ -233,8 +233,8 @@ function ensureVerdantSchema(PDO $pdo): void
                     'Avoid watering on a fixed calendar. Check the top five centimetres of mix with your fingers and water thoroughly only when that upper layer has dried. Excess water sitting in a saucer is far more harmful than a slightly late watering.',
                     'Every month or two, wipe the broad leaves gently with a damp cloth so dust never blocks the daylight they rely on.',
                 ],
-                '/images/monstera.webp',
-                'Monstera deliciosa with broad fenestrated leaves in a ceramic pot',
+                '/images/cat-tropical.webp',
+                'Tropical broad-leaved houseplants thriving in warm conservatory daylight',
                 'Living With a Monstera Deliciosa — Verdant Botanical Journal',
                 'Practical care notes on watering, potting mix, and light for Monstera deliciosa indoors.',
             ],
@@ -249,8 +249,8 @@ function ensureVerdantSchema(PDO $pdo): void
                     'Always pair a plant with a pot that has a clear drainage hole and a chunky, breathable mix suited to its species — bark and perlite for tropical aroids, grit and coarse sand for succulents.',
                     'After watering thoroughly, empty the saucer fifteen minutes later. That single habit prevents more houseplant setbacks than any fertilizer.',
                 ],
-                '/images/service-care.webp',
-                'Hands repotting a healthy indoor plant with fresh draining soil mix',
+                '/images/about-roots.webp',
+                'Healthy white roots and chunky aerated soil beside unglazed terracotta drainage pots',
                 'Why Drainage Matters More Than Your Watering Schedule — Verdant Botanical Journal',
                 'Learn how soil aeration, drainage holes, and seasonal watering prevent root stress in houseplants.',
             ],
